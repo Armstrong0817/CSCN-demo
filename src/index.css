@@ -1,0 +1,113 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "IBM Plex Sans", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-obsidian-950: #070B12;
+  --color-obsidian-900: #0B111C;
+  --color-obsidian-850: #0F1726;
+  --color-obsidian-800: #141E30;
+  --color-obsidian-700: #1E2C44;
+  --color-telemetry-cyan: #22D3EE;
+  --color-telemetry-blue: #3B82F6;
+  --color-telemetry-amber: #F59E0B;
+  --color-telemetry-emerald: #10B981;
+  --color-telemetry-rose: #F43F5E;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #070B12;
+    color: #E2E8F0;
+    font-family: var(--font-sans);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #1E2C44 #0B111C;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #0B111C;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #26354D;
+    border-radius: 3px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #364B6B;
+  }
+}
+
+/* Custom precision range input styling */
+input[type="range"].telemetry-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 2px;
+  background: #1E2C44;
+  outline: none;
+}
+
+input[type="range"].telemetry-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: #22D3EE;
+  border: 1px solid #070B12;
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+input[type="range"].telemetry-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  background: #67E8F9;
+}
+
+input[type="range"].telemetry-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: #22D3EE;
+  border: 1px solid #070B12;
+  cursor: pointer;
+}
+
+/* SVG packet and dashed line animation */
+@keyframes linkFlow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-link-flow {
+  animation: linkFlow 1.4s linear infinite;
+}
+
+.animate-link-flow-slow {
+  animation: linkFlow 2.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-link-flow,
+  .animate-link-flow-slow {
+    animation: none;
+  }
+}

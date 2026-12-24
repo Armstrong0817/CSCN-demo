@@ -1,0 +1,6 @@
+{
+  "name": "卫星互联网智能底座 — 地面仿真验收试验环境原型",
+  "description": "面向云-边-星-端异构算力架构的卫星互联网智能底座地面仿真验收试验环境，支持弱网故障注入、星地协同重调度、全链路 Trace 追踪与验收指标举证。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
