@@ -4,10 +4,13 @@ import {
   GroundNodeId,
   LinkCurvePoint,
   LinkMetrics,
+  LinkMode,
+  LinkProfileId,
   ResourceCandidate,
   SatelliteBase,
   SatelliteServiceDef,
   SchedulerRequest,
+  ServiceDeployPhase,
   SmartPolicyId,
   StationSatSummary,
   SubmitMode,
@@ -17,15 +20,20 @@ import {
   VisibleWindow,
 } from '../types/sim';
 import {
+  LINK_PROFILES,
   MAX_VIS_DISTANCE_KM,
   MIN_ELEVATION_DEG,
   ORBIT_ALTITUDE_KM,
   ORBIT_PERIOD_SEC,
   ORBIT_PLANES,
+  RAIN_LOSS_BONUS_PCT,
+  RAIN_WEATHER_FACTOR,
   SATS_PER_PLANE,
   TERMINAL_META,
   TOTAL_SATELLITES,
   VM_SERVICES_POOL,
+  clientTypeToLinkProfile,
+  terminalIdToLinkProfile,
 } from '../data/geoAndConfig';
 
 const EARTH_RADIUS_KM = 6371;
@@ -117,14 +125,121 @@ export function computeIslDistance(
   return Math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2);
 }
 
-// Compute physically plausible link metrics between any two nodes
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function computeUploadTimeSec(
+  payloadSizeMb: number,
+  uplinkMbps: number,
+  packetLossPct: number
+): number {
+  if (uplinkMbps <= 0 || packetLossPct >= 100) return 0;
+  const effectiveFactor = Math.max(0.05, 1 - packetLossPct / 100);
+  return (payloadSizeMb * 8) / uplinkMbps / effectiveFactor;
+}
+
+export function computeProfiledLinkParams(
+  distanceKm: number,
+  elevationDeg: number,
+  profileId: LinkProfileId,
+  inWindow: boolean,
+  broken: boolean,
+  rainAttenuation = false
+): {
+  linkMode: LinkMode;
+  linkProfile: LinkProfileId;
+  uplinkMbps: number;
+  downlinkMbps: number;
+  oneWayPropMs: number;
+  rttMs: number;
+  packetLossPct: number;
+} {
+  const linkMode: LinkMode = profileId === 'ground_relay' ? 'ground_relay' : 'sat_access';
+
+  if (profileId === 'ground_relay') {
+    if (broken) {
+      return {
+        linkMode,
+        linkProfile: profileId,
+        uplinkMbps: 0,
+        downlinkMbps: 0,
+        oneWayPropMs: 0,
+        rttMs: 0,
+        packetLossPct: 100,
+      };
+    }
+    return {
+      linkMode,
+      linkProfile: profileId,
+      uplinkMbps: 150,
+      downlinkMbps: 320,
+      oneWayPropMs: 1.2,
+      rttMs: 24.0,
+      packetLossPct: 0.2,
+    };
+  }
+
+  const profile = LINK_PROFILES[profileId];
+  const oneWayPropMs = round2(distanceKm / SPEED_OF_LIGHT_KM_PER_MS);
+  if (!inWindow || broken) {
+    return {
+      linkMode,
+      linkProfile: profileId,
+      uplinkMbps: 0,
+      downlinkMbps: 0,
+      oneWayPropMs,
+      rttMs: 0,
+      packetLossPct: 100,
+    };
+  }
+
+  const elevRad = degToRad(clamp(elevationDeg, 0, 90));
+  const sinElev = Math.sin(elevRad);
+  const elevFactor = 0.25 + 0.75 * sinElev;
+  const weatherFactor = rainAttenuation ? RAIN_WEATHER_FACTOR : 1.0;
+  const weatherLossBonus = rainAttenuation ? RAIN_LOSS_BONUS_PCT : 0;
+
+  const uplinkMbps = round2(profile.peakUpMbps * elevFactor * weatherFactor);
+  const downlinkMbps = round2(profile.peakDownMbps * elevFactor * weatherFactor);
+  const rttMs = round1(
+    2 * oneWayPropMs + profile.baseOverheadMs + (1 - sinElev) * profile.lowElevPenaltyMs
+  );
+  const packetLossPct = clamp(
+    round2(profile.baseLossPct + (1 - sinElev) * profile.lowElevLossPct + weatherLossBonus),
+    0.05,
+    15
+  );
+
+  return {
+    linkMode,
+    linkProfile: profileId,
+    uplinkMbps,
+    downlinkMbps,
+    oneWayPropMs,
+    rttMs,
+    packetLossPct,
+  };
+}
+
+// Compute physically plausible asymmetric link metrics between any two nodes
 export function estimateLinkMetrics(
   nodeAId: string,
   nodeBId: string,
   satMap: Map<string, SatelliteBase>,
   groundMap: Map<string, GroundNode>,
   simSec: number,
-  faultedPairKeys: Set<string>
+  faultedPairKeys: Set<string>,
+  profileOverride?: LinkProfileId,
+  rainAttenuation = false
 ): LinkMetrics {
   const key = pairKey(nodeAId, nodeBId);
   const broken = faultedPairKeys.has(key);
@@ -135,17 +250,19 @@ export function estimateLinkMetrics(
   const gndB = groundMap.get(nodeBId);
 
   if (gndA && gndB) {
-    // Terrestrial fiber backbone
+    // Terrestrial ground relay backbone (does not vary with orbit)
     const dist = computeIslDistance(gndA.lat, gndA.lon, gndB.lat, gndB.lon, 0);
+    const params = computeProfiledLinkParams(dist, 90, 'ground_relay', !broken, broken, false);
     return {
       nodeAId,
       nodeBId,
       distanceKm: Math.round(dist),
       elevationDeg: 90,
       inWindow: !broken,
-      rateMbps: broken ? 0 : Math.round(Math.max(820, 1000 - dist * 0.03)),
-      latencyMs: broken ? 999 : Number(Math.max(2, dist / 200 + 1.5).toFixed(1)),
-      lossPct: broken ? 100 : 0.05,
+      ...params,
+      rateMbps: params.downlinkMbps,
+      latencyMs: params.rttMs,
+      lossPct: params.packetLossPct,
       broken,
     };
   }
@@ -156,25 +273,29 @@ export function estimateLinkMetrics(
     const dist = computeIslDistance(posA.lat, posA.lon, posB.lat, posB.lon, ORBIT_ALTITUDE_KM);
     const maxIslRange = 3600;
     const inWindow = !broken && dist <= maxIslRange;
-    const rate = inWindow
-      ? Math.round(Math.max(120, 950 * (1 - (dist / maxIslRange) * 0.72)))
-      : 0;
-    const propMs = dist / SPEED_OF_LIGHT_KM_PER_MS;
-    const latency = inWindow ? Number((propMs + 4.5).toFixed(1)) : 999;
+    const params = computeProfiledLinkParams(
+      dist,
+      inWindow ? Math.max(15, 90 * (1 - dist / maxIslRange)) : 0,
+      'gw_sat',
+      inWindow,
+      broken,
+      false
+    );
     return {
       nodeAId,
       nodeBId,
       distanceKm: Math.round(dist),
       elevationDeg: 90,
       inWindow,
-      rateMbps: rate,
-      latencyMs: latency,
-      lossPct: broken ? 100 : inWindow ? Number((0.15 + (dist / maxIslRange) * 1.1).toFixed(2)) : 100,
+      ...params,
+      rateMbps: params.downlinkMbps,
+      latencyMs: params.rttMs,
+      lossPct: params.packetLossPct,
       broken,
     };
   }
 
-  // Satellite <-> Ground (center or gateway)
+  // Satellite <-> Ground (datacenter ground relay vs gateway feeder vs user-access profile)
   const sat = satA ?? satB;
   const gnd = gndA ?? gndB;
   if (sat && gnd) {
@@ -186,33 +307,30 @@ export function estimateLinkMetrics(
       pos.lon,
       sat.altKm
     );
-    // Physical LEO 550km visibility: elevation >= 10° or (elevation >= 5° and slant range <= 2200km)
+    // Keep existing LEO 550km visibility formula unchanged: elev >= 10° or (elev >= 5° and dist <= 2200km)
     const inWindow =
       !broken &&
       (elevationDeg >= MIN_ELEVATION_DEG || (elevationDeg >= 5 && distanceKm <= MAX_VIS_DISTANCE_KM));
 
-    // Parabolic rate peak (100 ~ 890 Mbps) & U-shaped latency valley (~2.6 ~ 14.2 ms)
-    const norm = Math.max(0, Math.min(1, (elevationDeg - 5) / 85));
-    const rate = inWindow
-      ? Math.round(100 + Math.pow(Math.sin(norm * Math.PI * 0.5), 1.2) * 790)
-      : 0;
-    const propMs = distanceKm / SPEED_OF_LIGHT_KM_PER_MS; // ~1.83ms at zenith to ~7.3ms at horizon
-    const overheadMs = 0.8 + Math.pow(1 - norm, 1.35) * 6.2;
-    const latency = inWindow ? Number((propMs + overheadMs).toFixed(1)) : 0;
-    const loss = broken
-      ? 100
-      : inWindow
-        ? Number((0.15 + Math.pow(1 - norm, 1.5) * 2.6).toFixed(2))
-        : 100;
+    const effectiveProfile: LinkProfileId = profileOverride ?? 'gw_sat';
+    const params = computeProfiledLinkParams(
+      distanceKm,
+      elevationDeg,
+      effectiveProfile,
+      inWindow,
+      broken,
+      rainAttenuation
+    );
     return {
       nodeAId,
       nodeBId,
       distanceKm: Math.round(distanceKm),
       elevationDeg: Number(elevationDeg.toFixed(1)),
       inWindow,
-      rateMbps: rate,
-      latencyMs: latency,
-      lossPct: loss,
+      ...params,
+      rateMbps: params.downlinkMbps,
+      latencyMs: params.rttMs,
+      lossPct: params.packetLossPct,
       broken,
     };
   }
@@ -223,8 +341,15 @@ export function estimateLinkMetrics(
     distanceKm: 0,
     elevationDeg: 0,
     inWindow: false,
+    linkMode: 'sat_access',
+    linkProfile: profileOverride ?? 'gw_sat',
+    uplinkMbps: 0,
+    downlinkMbps: 0,
+    oneWayPropMs: 0,
+    rttMs: 0,
+    packetLossPct: 100,
     rateMbps: 0,
-    latencyMs: 999,
+    latencyMs: 0,
     lossPct: 100,
     broken,
   };
@@ -442,16 +567,18 @@ export function propagateSatellites(
   });
 }
 
-// Compute future visible windows and rate/latency curve for a selected pair (next 95 minutes)
+// Compute future visible windows and asymmetric rate/RTT curve for a selected pair (next 95 minutes, 30s step unchanged)
 export function analyzePairWindows(
   nodeAId: string,
   nodeBId: string,
   satMap: Map<string, SatelliteBase>,
   groundMap: Map<string, GroundNode>,
   startSimSec: number,
-  faultedPairKeys: Set<string>
+  faultedPairKeys: Set<string>,
+  profileOverride?: LinkProfileId,
+  rainAttenuation = false
 ): { windows: VisibleWindow[]; curve: LinkCurvePoint[]; current: LinkMetrics } {
-  const stepSec = 30; // smooth 30s sampling over 95 min orbit (~190 pts)
+  const stepSec = 30; // Keep existing 30s sampling unchanged
   const totalSpanSec = ORBIT_PERIOD_SEC;
   const curve: LinkCurvePoint[] = [];
   const windows: VisibleWindow[] = [];
@@ -460,17 +587,34 @@ export function analyzePairWindows(
     startSec: number;
     peakElev: number;
     peakRate: number;
+    peakUp: number;
+    peakDown: number;
     minLat: number;
+    minRtt: number;
+    minLoss: number;
   } | null = null;
 
   for (let offset = 0; offset <= totalSpanSec; offset += stepSec) {
     const t = startSimSec + offset;
-    const m = estimateLinkMetrics(nodeAId, nodeBId, satMap, groundMap, t, faultedPairKeys);
+    const m = estimateLinkMetrics(
+      nodeAId,
+      nodeBId,
+      satMap,
+      groundMap,
+      t,
+      faultedPairKeys,
+      profileOverride,
+      rainAttenuation
+    );
     curve.push({
       timeSec: t,
       timeLabel: formatSimClock(t).slice(0, 5),
-      rateMbps: m.rateMbps,
-      latencyMs: m.inWindow ? m.latencyMs : null,
+      rateMbps: m.downlinkMbps,
+      uplinkMbps: m.uplinkMbps,
+      downlinkMbps: m.downlinkMbps,
+      latencyMs: m.inWindow ? m.rttMs : null,
+      rttMs: m.inWindow ? m.rttMs : null,
+      packetLossPct: m.packetLossPct,
       elevationDeg: m.elevationDeg,
       inWindow: m.inWindow ? 1 : 0,
     });
@@ -480,13 +624,21 @@ export function analyzePairWindows(
         activeWin = {
           startSec: t,
           peakElev: m.elevationDeg,
-          peakRate: m.rateMbps,
-          minLat: m.latencyMs,
+          peakRate: m.downlinkMbps,
+          peakUp: m.uplinkMbps,
+          peakDown: m.downlinkMbps,
+          minLat: m.rttMs,
+          minRtt: m.rttMs,
+          minLoss: m.packetLossPct,
         };
       } else {
         activeWin.peakElev = Math.max(activeWin.peakElev, m.elevationDeg);
-        activeWin.peakRate = Math.max(activeWin.peakRate, m.rateMbps);
-        activeWin.minLat = Math.min(activeWin.minLat, m.latencyMs);
+        activeWin.peakRate = Math.max(activeWin.peakRate, m.downlinkMbps);
+        activeWin.peakUp = Math.max(activeWin.peakUp, m.uplinkMbps);
+        activeWin.peakDown = Math.max(activeWin.peakDown, m.downlinkMbps);
+        activeWin.minLat = Math.min(activeWin.minLat, m.rttMs);
+        activeWin.minRtt = Math.min(activeWin.minRtt, m.rttMs);
+        activeWin.minLoss = Math.min(activeWin.minLoss, m.packetLossPct);
       }
     } else if (activeWin) {
       windows.push({
@@ -497,7 +649,11 @@ export function analyzePairWindows(
         durationSec: t - activeWin.startSec,
         peakElevationDeg: Number(activeWin.peakElev.toFixed(1)),
         peakRateMbps: activeWin.peakRate,
+        peakUplinkMbps: activeWin.peakUp,
+        peakDownlinkMbps: activeWin.peakDown,
         minLatencyMs: activeWin.minLat,
+        minRttMs: activeWin.minRtt,
+        minPacketLossPct: activeWin.minLoss,
       });
       activeWin = null;
     }
@@ -513,11 +669,24 @@ export function analyzePairWindows(
       durationSec: endT - activeWin.startSec,
       peakElevationDeg: Number(activeWin.peakElev.toFixed(1)),
       peakRateMbps: activeWin.peakRate,
+      peakUplinkMbps: activeWin.peakUp,
+      peakDownlinkMbps: activeWin.peakDown,
       minLatencyMs: activeWin.minLat,
+      minRttMs: activeWin.minRtt,
+      minPacketLossPct: activeWin.minLoss,
     });
   }
 
-  const current = estimateLinkMetrics(nodeAId, nodeBId, satMap, groundMap, startSimSec, faultedPairKeys);
+  const current = estimateLinkMetrics(
+    nodeAId,
+    nodeBId,
+    satMap,
+    groundMap,
+    startSimSec,
+    faultedPairKeys,
+    profileOverride,
+    rainAttenuation
+  );
   return { windows, curve, current };
 }
 
@@ -626,6 +795,74 @@ export function resetTraceCounter() {
   traceSeq = 201;
 }
 
+export function findGatewayPassForSat(
+  sat: SatelliteBase,
+  groundNodes: GroundNode[],
+  simSec: number,
+  faultedPairKeys: Set<string>
+): {
+  gwVisibleNow: boolean;
+  visibleGwId?: GroundNodeId;
+  visibleGwName?: string;
+  nextGwPassSec: number | null;
+  nextGwPassName?: string;
+} {
+  const gateways = groundNodes.filter((g) => g.kind === 'gateway');
+  let bestVis: { id: GroundNodeId; name: string; elev: number } | null = null;
+  for (const gw of gateways) {
+    if (faultedPairKeys.has(pairKey(sat.id, gw.id))) continue;
+    const pos = computeSatLatLon(sat, simSec);
+    const { distanceKm, elevationDeg } = computeElevationAndDistance(
+      gw.lat,
+      gw.lon,
+      pos.lat,
+      pos.lon,
+      sat.altKm
+    );
+    const visible =
+      elevationDeg >= MIN_ELEVATION_DEG || (elevationDeg >= 5 && distanceKm <= MAX_VIS_DISTANCE_KM);
+    if (visible && (!bestVis || elevationDeg > bestVis.elev)) {
+      bestVis = { id: gw.id, name: gw.shortName, elev: elevationDeg };
+    }
+  }
+  if (bestVis) {
+    return {
+      gwVisibleNow: true,
+      visibleGwId: bestVis.id,
+      visibleGwName: bestVis.name,
+      nextGwPassSec: simSec,
+      nextGwPassName: bestVis.name,
+    };
+  }
+
+  // Scan next 95 minutes at 30s step to locate earliest feeder gateway window
+  for (let offset = 30; offset <= ORBIT_PERIOD_SEC; offset += 30) {
+    const t = simSec + offset;
+    const pos = computeSatLatLon(sat, t);
+    for (const gw of gateways) {
+      if (faultedPairKeys.has(pairKey(sat.id, gw.id))) continue;
+      const { distanceKm, elevationDeg } = computeElevationAndDistance(
+        gw.lat,
+        gw.lon,
+        pos.lat,
+        pos.lon,
+        sat.altKm
+      );
+      const visible =
+        elevationDeg >= MIN_ELEVATION_DEG || (elevationDeg >= 5 && distanceKm <= MAX_VIS_DISTANCE_KM);
+      if (visible) {
+        return {
+          gwVisibleNow: false,
+          nextGwPassSec: t,
+          nextGwPassName: gw.shortName,
+        };
+      }
+    }
+  }
+
+  return { gwVisibleNow: false, nextGwPassSec: null };
+}
+
 export function createScheduledTask(params: {
   terminalId: TerminalId;
   clientLabel?: string;
@@ -635,6 +872,11 @@ export function createScheduledTask(params: {
   manualTargetId: string;
   frameSizeMb?: number;
   deployMode?: 'deploy_new' | 'call_existing';
+  prestageStatus?: ServiceDeployPhase;
+  gwNodeName?: string;
+  clientCoord?: { lat: number; lon: number };
+  linkProfileOverride?: LinkProfileId;
+  rainAttenuation?: boolean;
   sats: SatelliteBase[];
   groundNodes: GroundNode[];
   simSec: number;
@@ -648,7 +890,12 @@ export function createScheduledTask(params: {
     submitMode,
     manualTargetId,
     frameSizeMb = 6.5,
-    deployMode = 'deploy_new',
+    deployMode = 'call_existing',
+    prestageStatus = 'ready',
+    gwNodeName,
+    clientCoord,
+    linkProfileOverride,
+    rainAttenuation = false,
     sats,
     groundNodes,
     simSec,
@@ -662,65 +909,104 @@ export function createScheduledTask(params: {
   const traceId = `TR-${String(Math.floor(simSec % 10000)).padStart(4, '0')}-${traceSeq++}`;
   const createdAtLabel = formatSimClock(simSec);
 
-  const getBestGroundLink = (sat: SatelliteBase): { gw: GroundNode; metrics: LinkMetrics } | null => {
-    let best: { gw: GroundNode; metrics: LinkMetrics } | null = null;
-    for (const g of groundNodes) {
-      const m = estimateLinkMetrics(sat.id, g.id, satMap, groundMap, simSec, faultedPairKeys);
-      if (m.inWindow && (!best || m.rateMbps > best.metrics.rateMbps)) {
-        best = { gw: g, metrics: m };
-      }
-    }
-    return best;
-  };
-
   let targetNodeId = 'dc-bj';
   let targetNodeName = dc.shortName;
   let hardwareLabel: ComputeVendor = '昇腾 NPU';
   let routeNodeIds: string[] = [terminalId, 'gw-bj', 'dc-bj'];
-  let windowRateMbps = 820;
-  let windowLatencyMs = 9.2;
+  let linkMode: LinkMode = 'ground_relay';
+  let linkProfile: LinkProfileId = 'ground_relay';
+  let uplinkMbps = 150;
+  let downlinkMbps = 320;
+  let oneWayPropMs = 1.2;
+  let rttMs = 24;
+  let packetLossPct = 0.2;
   let computeLatencyMs = dc.serverCount === 2 ? 56 : 82;
   let reroutedReason: string | undefined;
 
   if (manualTargetId && manualTargetId !== 'dc-bj' && satMap.has(manualTargetId)) {
     const targetSat = satMap.get(manualTargetId)!;
-    const bestLink = getBestGroundLink(targetSat);
     targetNodeId = targetSat.id;
     targetNodeName = targetSat.id;
+    linkMode = 'sat_access';
+    linkProfile = linkProfileOverride ?? terminalIdToLinkProfile(terminalId);
     hardwareLabel =
       targetSat.tier === 'physical'
         ? targetSat.physicalBinding?.vendorLabel ?? '天数 MR-100'
         : '虚拟化 VM';
     computeLatencyMs = targetSat.tier === 'physical' ? 96 : 148;
-    if (bestLink) {
-      routeNodeIds = [terminalId, targetSat.id, bestLink.gw.id];
-      windowRateMbps = bestLink.metrics.rateMbps;
-      windowLatencyMs = bestLink.metrics.latencyMs;
-    } else {
-      routeNodeIds = [terminalId, targetSat.id, 'gw-bj'];
-      windowRateMbps = 0;
-      windowLatencyMs = 0;
-      reroutedReason = `目标卫星 ${targetSat.id} 当前不在信关站可见窗口内，等待进入窗口后建立星地回传`;
+
+    const pos = computeSatLatLon(targetSat, simSec);
+    const refLat = clientCoord?.lat ?? term.lat;
+    const refLon = clientCoord?.lon ?? term.lon;
+    const { distanceKm, elevationDeg } = computeElevationAndDistance(
+      refLat,
+      refLon,
+      pos.lat,
+      pos.lon,
+      targetSat.altKm
+    );
+    const broken = Array.from(faultedPairKeys).some((k) => k.includes(targetSat.id));
+    const inClientWindow =
+      !broken &&
+      (elevationDeg >= MIN_ELEVATION_DEG || (elevationDeg >= 5 && distanceKm <= MAX_VIS_DISTANCE_KM));
+
+    const lParams = computeProfiledLinkParams(
+      distanceKm,
+      elevationDeg,
+      linkProfile,
+      inClientWindow,
+      broken,
+      rainAttenuation
+    );
+    uplinkMbps = lParams.uplinkMbps;
+    downlinkMbps = lParams.downlinkMbps;
+    oneWayPropMs = lParams.oneWayPropMs;
+    rttMs = lParams.rttMs;
+    packetLossPct = lParams.packetLossPct;
+
+    routeNodeIds = [terminalId, targetSat.id];
+    if (!inClientWindow) {
+      reroutedReason = `目标卫星 ${targetSat.id} 当前不在客户端可见窗口内（仰角 ${elevationDeg.toFixed(1)}° / 斜距 ${Math.round(distanceKm)}km）`;
     }
   } else {
     targetNodeId = 'dc-bj';
     targetNodeName = dc.shortName;
     hardwareLabel = '昇腾 NPU';
-    routeNodeIds = [terminalId, 'gw-bj', 'dc-bj'];
+    linkMode = 'ground_relay';
+    linkProfile = 'ground_relay';
+    const gParams = computeProfiledLinkParams(240, 90, 'ground_relay', true, false, false);
+    uplinkMbps = gParams.uplinkMbps;
+    downlinkMbps = gParams.downlinkMbps;
+    oneWayPropMs = gParams.oneWayPropMs;
+    rttMs = gParams.rttMs;
+    packetLossPct = gParams.packetLossPct;
+    routeNodeIds = [terminalId, 'dc-bj'];
   }
 
+  const uploadTimeSec = computeUploadTimeSec(frameSizeMb, uplinkMbps, packetLossPct);
   const transmissionLatencyMs =
-    windowRateMbps <= 0
-      ? 0
-      : Math.round(windowLatencyMs * 2 + (frameSizeMb * 8) / Math.max(10, windowRateMbps) * 18 + 10);
+    uplinkMbps <= 0 ? 0 : Math.round(uploadTimeSec * 1000 + rttMs);
 
   const step1 = 10;
-  const step2 = deployMode === 'call_existing' ? 6 : 24;
-  const step3 = 18;
-  const step4 = reroutedReason ? 32 : 12;
+  const step2 = deployMode === 'call_existing' ? 4 : 18;
+  const step3 = 16;
+  const step4 = reroutedReason ? 28 : 10;
   const totalLatencyMs = step1 + step2 + step3 + step4 + computeLatencyMs + transmissionLatencyMs;
   const displayClient = clientLabel || term.shortName;
-  const kgEvidence = `查询参数：服务「${serviceName}」· 目标节点 ${targetNodeName}（${hardwareLabel}）· 调度方式 ${submitMode === 'auto' ? '智能调度' : '手动选点'}`;
+
+  const groundRelayNote =
+    linkMode === 'ground_relay' && (terminalId === 'term-uav' || terminalId === 'term-phone')
+      ? '当前经地面试验网中转模拟回传至北京中心（真实无网环境需经星地/信关站回传）'
+      : undefined;
+
+  const kgEvidence = `链路：${linkMode === 'ground_relay' ? '地面中转直达' : LINK_PROFILES[linkProfile].shortLabel} · 上行 ${uplinkMbps} / 下行 ${downlinkMbps} Mbps · RTT ${rttMs} ms · 丢包 ${packetLossPct}%`;
+
+  const prestageDetail =
+    linkMode === 'ground_relay'
+      ? `地面网络中转直达（不经卫星，作地面对照/兜底算力）。${groundRelayNote ? ` ${groundRelayNote}` : ''}`
+      : deployMode === 'call_existing'
+        ? `命中已预置就绪实例 → 过境窗口内直接调用推理（${serviceName} @ ${targetNodeName}）。`
+        : `运维预置阶段：经信关站 [${gwNodeName ?? '地面信关站'}] 提前下发并开放服务 → 业务调用阶段：过境窗口直接调用。`;
 
   const steps: TraceStep[] = [
     {
@@ -729,40 +1015,40 @@ export function createScheduledTask(params: {
       moduleName: '终端接入',
       nodeId: terminalId,
       nodeLabel: displayClient,
-      hardwareLabel: term.hardwareLabel,
+      hardwareLabel: LINK_PROFILES[linkProfile].shortLabel,
       durationMs: step1,
       status: 'success',
-      detail: `${displayClient} 提交服务「${serviceName}」处理请求（数据量 ${frameSizeMb} MB）。`,
+      detail: `${displayClient} 提交服务「${serviceName}」请求（单帧 ${frameSizeMb} MB，${LINK_PROFILES[linkProfile].label}）。${groundRelayNote ? ` ${groundRelayNote}` : ''}`,
     },
     {
       index: 2,
-      title: deployMode === 'call_existing' ? '复用已部署服务' : '服务部署与启动',
-      moduleName: '卫星服务编排',
+      title: deployMode === 'call_existing' ? '命中已就绪服务' : '预置部署与就绪',
+      moduleName: '两阶段服务编排',
       nodeId: targetNodeId,
       nodeLabel: targetNodeName,
       hardwareLabel,
       durationMs: step2,
       status: 'success',
-      detail:
-        deployMode === 'call_existing'
-          ? `节点 ${targetNodeName} 已运行「${serviceName}」，直接建立调用会话。`
-          : `向 ${targetNodeName} 下发「${serviceName}」容器并完成健康检查拉起。`,
+      detail: prestageDetail,
     },
     {
       index: 3,
       title: '过境窗口与链路核查',
       moduleName: '180星仿真平台',
       nodeId: targetNodeId,
-      nodeLabel: '轨道/窗口接口',
-      hardwareLabel: '仿真查询',
+      nodeLabel: linkMode === 'ground_relay' ? '地面试验网' : '星地接入链路',
+      hardwareLabel: linkMode === 'ground_relay' ? 'ground_relay' : 'sat_access',
       durationMs: step3,
       status: 'success',
-      detail: '核验节点可见窗口、可用显存与星地链路参数。',
+      detail:
+        linkMode === 'ground_relay'
+          ? '地面中转直达基线，不受卫星过境可见窗口约束。'
+          : '受卫星过境可见窗口约束，按实际仰角/斜距与丢包系数计算传输耗时。',
       evidence: kgEvidence,
     },
     {
       index: 4,
-      title: reroutedReason ? '等待过境窗口' : '资源通道就绪',
+      title: reroutedReason ? '等待过境窗口' : '业务通道就绪',
       moduleName: '资源调度平台',
       nodeId: targetNodeId,
       nodeLabel: targetNodeName,
@@ -771,7 +1057,7 @@ export function createScheduledTask(params: {
       status: reroutedReason ? 'rescheduled' : 'success',
       detail: reroutedReason
         ? reroutedReason
-        : `通道建立完成，实时速率 ${windowRateMbps} Mbps / 时延 ${windowLatencyMs} ms。`,
+        : `通道就绪：上行 ${uplinkMbps} Mbps / 下行 ${downlinkMbps} Mbps / RTT ${rttMs} ms / 丢包 ${packetLossPct}%。`,
       evidence: `路径：${routeNodeIds.join(' → ')}`,
     },
     {
@@ -783,21 +1069,21 @@ export function createScheduledTask(params: {
       hardwareLabel,
       durationMs: computeLatencyMs,
       status: 'running',
-      detail: `在 ${targetNodeName}（${hardwareLabel}）上执行「${serviceName}」任务。`,
+      detail: `在 ${targetNodeName}（${hardwareLabel}）执行「${serviceName}」推理。`,
     },
     {
       index: 6,
-      title: '结果数据回传',
-      moduleName: '星地协同传输',
+      title: '数据上行与回传',
+      moduleName: '上下行传输统计',
       nodeId: terminalId,
       nodeLabel: displayClient,
-      hardwareLabel: '下行回传',
+      hardwareLabel: `上行耗时 ${Math.round(uploadTimeSec * 1000)}ms`,
       durationMs: transmissionLatencyMs,
       status: 'pending',
       detail:
-        windowRateMbps > 0
-          ? `经可见链路回传处理结果至 ${displayClient}。`
-          : '等待过境窗口建立后回传结果。',
+        uplinkMbps > 0
+          ? `上行 ${frameSizeMb} MB（含重传系数）耗时 ${uploadTimeSec.toFixed(2)}s，单向光速 ${oneWayPropMs} ms，RTT ${rttMs} ms。`
+          : '当前不在过境可见窗口内，链路断开。',
     },
   ];
 
@@ -816,12 +1102,20 @@ export function createScheduledTask(params: {
     routeNodeIds,
     status: 'running',
     progress: 0.08,
-    windowRateMbps,
-    windowLatencyMs,
+    windowRateMbps: downlinkMbps,
+    windowLatencyMs: rttMs,
+    linkMode,
+    linkProfile,
+    uplinkMbps,
+    downlinkMbps,
+    oneWayPropMs,
+    rttMs,
+    packetLossPct,
+    prestageStatus,
     totalLatencyMs,
     computeLatencyMs,
     transmissionLatencyMs,
-    reroutedReason,
+    reroutedReason: reroutedReason ?? groundRelayNote,
     kgEvidence,
     steps,
   };
@@ -847,33 +1141,46 @@ export function scoreCandidatesByPolicy(
         };
       }
 
-      const passTimeliness = Math.min(30, Math.round((c.overlapRatioPct / 100) * 20 + (c.inWindowNow ? 10 : Math.max(0, 10 - c.waitMinutes * 0.25))));
+      const passTimeliness = Math.min(
+        26,
+        Math.round((c.overlapRatioPct / 100) * 16 + (c.inWindowNow ? 10 : Math.max(0, 10 - c.waitMinutes * 0.25)))
+      );
       const linkQuality = c.linkFaulted
-        ? 2
-        : Math.min(25, Math.max(4, Math.round((c.peakRateMbps / 880) * 20 + (1 - Math.min(1, c.minLatencyMs / 18)) * 5)));
+        ? 1
+        : Math.min(
+            22,
+            Math.max(
+              3,
+              Math.round(
+                (Math.min(200, c.peakDownlinkMbps) / 200) * 15 +
+                  (1 - Math.min(1, c.minRttMs / 90)) * 7
+              )
+            )
+          );
       const hardwareFit =
         c.nodeKind === 'physical'
           ? c.hardwareLabel.includes('MR-100')
-            ? 20
-            : 18
+            ? 18
+            : 16
           : c.nodeKind === 'ground'
-            ? 17
-            : 13;
-      const reuseBonus = c.hasExistingService ? 15 : 3;
+            ? 15
+            : 12;
+      // Strongly prefer already pre-staged & ready services so clients can call directly in-pass
+      const reuseBonus = c.prestageStatus === 'ready' ? 24 : c.prestageStatus === 'waiting_gw_window' ? 5 : 2;
       const loadBalance = Math.max(1, Math.min(10, Math.round((100 - c.computeUtil) / 10)));
 
       let totalRaw = 0;
       if (policy === 'latency') {
-        totalRaw = passTimeliness * 1.45 + linkQuality * 1.2 + hardwareFit * 0.7 + reuseBonus * 0.7 + loadBalance * 0.65;
+        totalRaw = passTimeliness * 1.3 + linkQuality * 1.25 + hardwareFit * 0.65 + reuseBonus * 0.9 + loadBalance * 0.5;
       } else if (policy === 'onboard_first') {
-        const spaceBoost = c.nodeKind === 'physical' ? 18 : c.nodeKind === 'vm' ? 9 : -10;
+        const spaceBoost = c.nodeKind === 'physical' ? 16 : c.nodeKind === 'vm' ? 9 : -14;
         totalRaw = passTimeliness + linkQuality + hardwareFit + reuseBonus + loadBalance + spaceBoost;
       } else if (policy === 'reuse_service') {
-        totalRaw = passTimeliness * 0.85 + linkQuality * 0.85 + hardwareFit * 0.85 + reuseBonus * 2.1 + loadBalance * 0.75;
+        totalRaw = passTimeliness * 0.75 + linkQuality * 0.75 + hardwareFit * 0.75 + reuseBonus * 1.8 + loadBalance * 0.65;
       } else {
         totalRaw = passTimeliness + linkQuality + hardwareFit + reuseBonus + loadBalance;
       }
-      if (c.linkFaulted) totalRaw = Math.max(5, totalRaw - 35);
+      if (c.linkFaulted) totalRaw = Math.max(4, totalRaw - 35);
 
       return {
         ...c,
@@ -906,6 +1213,8 @@ export function queryAreaAvailableResources(params: {
   simSec: number;
   faultedPairKeys: Set<string>;
   deployedNodeServices?: Map<string, Set<string>>; // nodeId -> Set<serviceId>
+  serviceStatusMap?: Map<string, ServiceDeployPhase>; // `${nodeId}::${serviceId}` -> phase
+  rainAttenuation?: boolean;
   policy?: SmartPolicyId;
 }): ResourceCandidate[] {
   const {
@@ -916,13 +1225,16 @@ export function queryAreaAvailableResources(params: {
     simSec,
     faultedPairKeys,
     deployedNodeServices = new Map(),
+    serviceStatusMap = new Map(),
+    rainAttenuation = false,
     policy = 'balanced',
   } = params;
 
   const reqStart = Math.max(0, request.startSec);
   const reqEnd = Math.max(reqStart + 60, request.endSec);
   const reqSpan = reqEnd - reqStart;
-  const stepSec = 30;
+  const stepSec = 30; // Keep existing 30s sampling unchanged
+  const clientProfile = clientTypeToLinkProfile(request.clientType);
   const candidates: ResourceCandidate[] = [];
 
   for (const sat of sats) {
@@ -959,10 +1271,16 @@ export function queryAreaAvailableResources(params: {
     const overlapRatioPct = Math.min(100, Math.round((overlapSec / Math.max(1, reqSpan)) * 100));
     const inWindowNow = simSec >= winStart && simSec <= winEnd;
     const waitMinutes = inWindowNow ? 0 : Math.max(0, Math.round((winStart - simSec) / 60));
-    const norm = Math.max(0, Math.min(1, (peakElev - 5) / 80));
     const linkFaulted = Array.from(faultedPairKeys).some((k) => k.includes(sat.id));
-    const peakRateMbps = linkFaulted ? 0 : Math.round(120 + Math.pow(norm, 0.85) * 760);
-    const minLatencyMs = linkFaulted ? 999 : Number((2.6 + Math.pow(1 - norm, 1.35) * 11.4).toFixed(1));
+
+    const lParams = computeProfiledLinkParams(
+      minDist,
+      peakElev,
+      clientProfile,
+      true,
+      linkFaulted,
+      rainAttenuation
+    );
 
     const memGb =
       sat.tier === 'physical'
@@ -976,8 +1294,14 @@ export function queryAreaAvailableResources(params: {
       service.supportedNodeKinds.includes(sat.tier) &&
       memGb >= service.minMemoryGb;
 
+    const statusKey = `${sat.id}::${service.id}`;
     const runningSvcs = deployedNodeServices.get(sat.id);
-    const hasExistingService = Boolean(runningSvcs && runningSvcs.has(service.id));
+    const mappedPhase = serviceStatusMap.get(statusKey);
+    const prestageStatus: ServiceDeployPhase =
+      mappedPhase ?? (runningSvcs && runningSvcs.has(service.id) ? 'ready' : 'unprepared');
+    const hasExistingService = prestageStatus === 'ready';
+
+    const gwPass = findGatewayPassForSat(sat, groundNodes, simSec, faultedPairKeys);
 
     candidates.push({
       nodeId: sat.id,
@@ -1012,23 +1336,40 @@ export function queryAreaAvailableResources(params: {
       waitMinutes,
       peakElevationDeg: Number(peakElev.toFixed(1)),
       minDistanceKm: Math.round(minDist),
-      peakRateMbps,
-      minLatencyMs,
+      linkMode: 'sat_access',
+      linkProfile: clientProfile,
+      peakRateMbps: lParams.downlinkMbps,
+      peakUplinkMbps: lParams.uplinkMbps,
+      peakDownlinkMbps: lParams.downlinkMbps,
+      oneWayPropMs: lParams.oneWayPropMs,
+      minLatencyMs: lParams.rttMs,
+      minRttMs: lParams.rttMs,
+      minPacketLossPct: lParams.packetLossPct,
       computeUtil: sat.computeUtil,
       hasExistingService,
       existingServiceName: hasExistingService ? service.name : '',
+      prestageStatus,
+      gwVisibleNow: gwPass.gwVisibleNow,
+      visibleGwId: gwPass.visibleGwId,
+      visibleGwName: gwPass.visibleGwName,
+      nextGwPassSec: gwPass.nextGwPassSec,
+      nextGwPassName: gwPass.nextGwPassName,
       linkFaulted,
       scores: { passTimeliness: 0, linkQuality: 0, hardwareFit: 0, reuseBonus: 0, loadBalance: 0, total: 0 },
     });
   }
 
-  // Always evaluate Beijing Ground Center if service supports ground deployment
+  // Always evaluate Beijing Ground Center as terrestrial relay baseline (not constrained by satellite pass)
   const dc = groundNodes.find((g) => g.id === 'dc-bj');
   if (dc) {
     const dcMem = (dc.npuCards ?? 4) * 32;
     const meetsGround = service.supportedNodeKinds.includes('ground');
+    const dcStatusKey = `${dc.id}::${service.id}`;
     const dcRunning = deployedNodeServices.get(dc.id);
-    const dcHasService = Boolean(dcRunning && dcRunning.has(service.id));
+    const dcMappedPhase = serviceStatusMap.get(dcStatusKey);
+    const dcPrestage: ServiceDeployPhase =
+      dcMappedPhase ?? (dcRunning && dcRunning.has(service.id) ? 'ready' : 'ready');
+    const gParams = computeProfiledLinkParams(240, 90, 'ground_relay', true, false, false);
     candidates.push({
       nodeId: dc.id,
       nodeLabel: dc.shortName,
@@ -1052,11 +1393,24 @@ export function queryAreaAvailableResources(params: {
       waitMinutes: 0,
       peakElevationDeg: 90,
       minDistanceKm: 0,
-      peakRateMbps: 920,
-      minLatencyMs: 9.8,
+      linkMode: 'ground_relay',
+      linkProfile: 'ground_relay',
+      peakRateMbps: gParams.downlinkMbps,
+      peakUplinkMbps: gParams.uplinkMbps,
+      peakDownlinkMbps: gParams.downlinkMbps,
+      oneWayPropMs: gParams.oneWayPropMs,
+      minLatencyMs: gParams.rttMs,
+      minRttMs: gParams.rttMs,
+      minPacketLossPct: gParams.packetLossPct,
       computeUtil: dc.computeUtil,
-      hasExistingService: dcHasService,
-      existingServiceName: dcHasService ? service.name : '',
+      hasExistingService: dcPrestage === 'ready',
+      existingServiceName: dcPrestage === 'ready' ? service.name : '',
+      prestageStatus: dcPrestage,
+      gwVisibleNow: true,
+      visibleGwId: 'dc-bj',
+      visibleGwName: '地面网络直达',
+      nextGwPassSec: simSec,
+      nextGwPassName: '地面网络直达',
       linkFaulted: false,
       scores: { passTimeliness: 0, linkQuality: 0, hardwareFit: 0, reuseBonus: 0, loadBalance: 0, total: 0 },
     });

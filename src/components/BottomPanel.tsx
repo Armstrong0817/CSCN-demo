@@ -207,13 +207,20 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
                       <span className="text-slate-100 font-medium">{activeTask.title}</span>
                       <span className="text-[#263854]">·</span>
                       <span className="text-amber-300">{activeTask.hardwareLabel}</span>
+                      <span className="text-[#263854]">·</span>
+                      <span className={activeTask.linkMode === 'ground_relay' ? 'text-violet-300' : 'text-slate-400'}>
+                        {activeTask.linkMode === 'ground_relay' ? '地面中转直达' : '卫星过境接入'}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums">
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
                       <span className="text-slate-300">
-                        窗口速率 <strong className="text-cyan-300">{activeTask.windowRateMbps}Mbps</strong>
+                        上/下行 <strong className="text-cyan-300">{activeTask.uplinkMbps}/{activeTask.downlinkMbps}Mbps</strong>
                       </span>
                       <span className="text-slate-300">
-                        窗口时延 <strong className="text-amber-300">{activeTask.windowLatencyMs}ms</strong>
+                        RTT <strong className="text-amber-300">{activeTask.rttMs}ms</strong>
+                      </span>
+                      <span className="text-slate-300">
+                        丢包 <strong className="text-slate-200">{activeTask.packetLossPct}%</strong>
                       </span>
                       <span className="text-slate-300">
                         总耗时 <strong className="text-emerald-400">{activeTask.totalLatencyMs}ms</strong>

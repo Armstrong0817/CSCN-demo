@@ -87,12 +87,43 @@ export interface VisibilityFilter {
   links: boolean;
 }
 
+export type LinkMode = 'ground_relay' | 'sat_access';
+
+export type LinkProfileId =
+  | 'phone_sat'
+  | 'drone_sat'
+  | 'pc_sat'
+  | 'gw_sat'
+  | 'ground_relay';
+
+export interface LinkProfileDef {
+  id: LinkProfileId;
+  label: string;
+  shortLabel: string;
+  peakUpMbps: number;
+  peakDownMbps: number;
+  baseOverheadMs: number;
+  lowElevPenaltyMs: number;
+  baseLossPct: number;
+  lowElevLossPct: number;
+  description: string;
+}
+
 export interface LinkMetrics {
   nodeAId: string;
   nodeBId: string;
   distanceKm: number;
   elevationDeg: number; // -90..90 (for sat-ground), or 90 for ISL
   inWindow: boolean;
+  // Asymmetric physical link model
+  linkMode: LinkMode;
+  linkProfile: LinkProfileId;
+  uplinkMbps: number;
+  downlinkMbps: number;
+  oneWayPropMs: number;
+  rttMs: number;
+  packetLossPct: number;
+  // Backward-compatible aliases
   rateMbps: number;
   latencyMs: number;
   lossPct: number;
@@ -107,14 +138,22 @@ export interface VisibleWindow {
   durationSec: number;
   peakElevationDeg: number;
   peakRateMbps: number;
+  peakUplinkMbps: number;
+  peakDownlinkMbps: number;
   minLatencyMs: number;
+  minRttMs: number;
+  minPacketLossPct: number;
 }
 
 export interface LinkCurvePoint {
   timeSec: number;
   timeLabel: string;
   rateMbps: number;
+  uplinkMbps: number;
+  downlinkMbps: number;
   latencyMs: number | null;
+  rttMs: number | null;
+  packetLossPct: number;
   elevationDeg: number;
   inWindow: number;
 }
@@ -162,6 +201,14 @@ export interface TaskRecord {
   progress: number; // 0..1
   windowRateMbps: number;
   windowLatencyMs: number;
+  linkMode: LinkMode;
+  linkProfile: LinkProfileId;
+  uplinkMbps: number;
+  downlinkMbps: number;
+  oneWayPropMs: number;
+  rttMs: number;
+  packetLossPct: number;
+  prestageStatus: ServiceDeployPhase;
   totalLatencyMs: number;
   computeLatencyMs: number;
   transmissionLatencyMs: number;
@@ -259,11 +306,25 @@ export interface ResourceCandidate {
   waitMinutes: number;
   peakElevationDeg: number;
   minDistanceKm: number;
+  // Asymmetric link & semantic fields
+  linkMode: LinkMode;
+  linkProfile: LinkProfileId;
   peakRateMbps: number;
+  peakUplinkMbps: number;
+  peakDownlinkMbps: number;
+  oneWayPropMs: number;
   minLatencyMs: number;
+  minRttMs: number;
+  minPacketLossPct: number;
   computeUtil: number;
   hasExistingService: boolean;
   existingServiceName: string;
+  prestageStatus: ServiceDeployPhase;
+  gwVisibleNow: boolean;
+  visibleGwId?: GroundNodeId;
+  visibleGwName?: string;
+  nextGwPassSec?: number | null;
+  nextGwPassName?: string;
   linkFaulted: boolean;
   scores: {
     passTimeliness: number;
@@ -276,7 +337,9 @@ export interface ResourceCandidate {
 }
 
 export type ServiceDeployPhase =
-  | 'pulling_image'
+  | 'unprepared'
+  | 'waiting_gw_window'
+  | 'prestaging_via_gw'
   | 'starting_container'
   | 'health_checking'
   | 'ready';
@@ -301,8 +364,20 @@ export interface DeployedServiceRecord {
   windowEndSec: number;
   windowStartLabel: string;
   windowEndLabel: string;
+  linkMode: LinkMode;
+  linkProfile: LinkProfileId;
   peakRateMbps: number;
+  uplinkMbps: number;
+  downlinkMbps: number;
+  oneWayPropMs: number;
   minLatencyMs: number;
+  rttMs: number;
+  packetLossPct: number;
+  gwNodeId?: GroundNodeId;
+  gwNodeName?: string;
+  nextGwPassSec?: number | null;
+  nextGwPassName?: string;
+  isPreExisting?: boolean;
   endpointLabel: string;
 }
 
@@ -316,12 +391,20 @@ export interface ClientTransferRecord {
   frameLabel: string;
   inputSizeMb: number;
   outputSizeKb: number;
+  linkMode: LinkMode;
+  linkProfile: LinkProfileId;
   uplinkRateMbps: number;
+  downlinkRateMbps: number;
+  oneWayPropMs: number;
+  rttMs: number;
+  packetLossPct: number;
+  uploadTimeMs: number;
   inferenceMs: number;
   totalMs: number;
   sentAtLabel: string;
   resultSummary: string;
   targetCoord: string;
+  prestageStatus: ServiceDeployPhase;
   status: 'transferring' | 'processing' | 'done';
   progress: number; // 0..100
 }

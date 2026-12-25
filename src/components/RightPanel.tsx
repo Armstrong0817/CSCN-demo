@@ -22,6 +22,7 @@ import {
 import {
   GroundNode,
   GroundNodeId,
+  LinkProfileId,
   SatelliteBase,
   SatelliteServiceDef,
   SchedulerRequest,
@@ -29,7 +30,7 @@ import {
   StationSatSummary,
   TerminalId,
 } from '../types/sim';
-import { TERMINAL_META } from '../data/geoAndConfig';
+import { LINK_PROFILES, TERMINAL_META } from '../data/geoAndConfig';
 import {
   analyzePairWindows,
   findNextPassTimeForStation,
@@ -67,6 +68,8 @@ interface RightPanelProps {
   onToggleStationFilterHighlight: () => void;
   stationSummaries: StationSatSummary[];
   onJumpToSimTime: (targetSimSec: number, focusSatId?: string) => void;
+  rainAttenuation?: boolean;
+  onToggleRainAttenuation?: () => void;
 }
 
 export const RightPanel: React.FC<RightPanelProps> = ({
@@ -96,6 +99,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onToggleStationFilterHighlight,
   stationSummaries,
   onJumpToSimTime,
+  rainAttenuation = false,
+  onToggleRainAttenuation,
 }) => {
   // Tab 1 state: generic preset-free service request form
   const enabledServices = useMemo(() => services.filter((s) => s.enabled), [services]);
@@ -136,6 +141,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       ? pairTargetId
       : groundNodes[1]?.id ?? 'gw-bj';
 
+  const [pairProfile, setPairProfile] = useState<LinkProfileId>('gw_sat');
+
   const pairAnalysis = useMemo(() => {
     return analyzePairWindows(
       validPairA,
@@ -143,11 +150,28 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       satMap,
       groundMap,
       simTimeSec,
-      faultedPairKeys
+      faultedPairKeys,
+      pairProfile,
+      rainAttenuation
     );
-    // Recompute smoothly every ~5s step or when selection/fault changes
+    // Recompute smoothly every ~5s step or when selection/fault/profile/weather changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [validPairA, validPairB, Math.floor(simTimeSec / 5), faultedPairKeys, physicalSats.length, vmSats.length]);
+  }, [validPairA, validPairB, Math.floor(simTimeSec / 5), faultedPairKeys, physicalSats.length, vmSats.length, pairProfile, rainAttenuation]);
+
+  const rateAxisMax = useMemo(() => {
+    const prof = LINK_PROFILES[pairAnalysis.current.linkProfile];
+    const peak = Math.max(prof.peakDownMbps, prof.peakUpMbps);
+    if (peak <= 6) return 6;
+    if (peak <= 90) return 90;
+    if (peak <= 220) return 220;
+    return 650;
+  }, [pairAnalysis.current.linkProfile]);
+
+  const rttAxisMax = useMemo(() => {
+    if (pairAnalysis.current.linkProfile === 'phone_sat') return 95;
+    if (pairAnalysis.current.linkProfile === 'gw_sat') return 55;
+    return 75;
+  }, [pairAnalysis.current.linkProfile]);
 
   const isPairBroken = faultedPairKeys.has(pairKey(validPairA, validPairB));
 
@@ -638,24 +662,69 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 </select>
               </div>
 
-              {/* Current Metrics: slant range + elevation together! */}
+              {/* Link Profile & Weather Attenuation Controls */}
+              <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px]">
+                <select
+                  value={pairProfile}
+                  onChange={(e) => setPairProfile(e.target.value as LinkProfileId)}
+                  disabled={pairAnalysis.current.linkMode === 'ground_relay'}
+                  className="flex-1 h-7 px-1.5 bg-[#070B12] border border-[#243652] rounded text-[10.5px] text-slate-200 disabled:opacity-50"
+                  aria-label="链路类型"
+                >
+                  <option value="gw_sat">信关馈电/部署链路 (600/600)</option>
+                  <option value="pc_sat">PC 用户接入 (40/200)</option>
+                  <option value="drone_sat">无人机用户接入 (30/80)</option>
+                  <option value="phone_sat">手机直连用户接入 (2/5)</option>
+                </select>
+                {onToggleRainAttenuation && (
+                  <label className="inline-flex items-center gap-1 text-slate-300 cursor-pointer whitespace-nowrap shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={rainAttenuation}
+                      onChange={onToggleRainAttenuation}
+                      className="accent-amber-400 cursor-pointer"
+                    />
+                    <span>降雨衰减</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] text-slate-400 px-0.5">
+                <span>
+                  链路语义：
+                  <strong className="text-slate-200 font-medium">
+                    {pairAnalysis.current.linkMode === 'ground_relay'
+                      ? '地面中转直达'
+                      : pairAnalysis.current.linkProfile === 'gw_sat'
+                        ? '信关馈电'
+                        : '用户接入'}
+                  </strong>
+                </span>
+                <span className="font-mono text-slate-500">
+                  单向光速 {pairAnalysis.current.oneWayPropMs}ms
+                </span>
+              </div>
+
+              {/* Current Metrics: slant range/elev, up/down, RTT/loss */}
               <div className="grid grid-cols-3 gap-1.5 text-center">
                 <div className="bg-[#070B12] border border-[#18253A] rounded py-1.5 px-1">
                   <div className="text-[10px] text-slate-500">斜距 / 仰角</div>
-                  <div className="text-[10.5px] font-mono tabular-nums text-slate-100 mt-0.5 whitespace-nowrap">
-                    {pairAnalysis.current.distanceKm}km / {pairAnalysis.current.elevationDeg.toFixed(1)}°
+                  <div className="text-[10px] font-mono tabular-nums text-slate-100 mt-0.5 whitespace-nowrap">
+                    {pairAnalysis.current.distanceKm}km/{pairAnalysis.current.elevationDeg.toFixed(0)}°
                   </div>
                 </div>
                 <div className="bg-[#070B12] border border-[#18253A] rounded py-1.5 px-1">
-                  <div className="text-[10px] text-slate-500">传输速率</div>
-                  <div className="text-[11px] font-mono tabular-nums text-cyan-300 mt-0.5">
-                    {pairAnalysis.current.rateMbps} Mbps
+                  <div className="text-[10px] text-slate-500">上/下行 Mbps</div>
+                  <div className="text-[10px] font-mono tabular-nums text-cyan-300 mt-0.5 whitespace-nowrap">
+                    {pairAnalysis.current.uplinkMbps}/{pairAnalysis.current.downlinkMbps}
                   </div>
                 </div>
                 <div className="bg-[#070B12] border border-[#18253A] rounded py-1.5 px-1">
-                  <div className="text-[10px] text-slate-500">传输时延</div>
-                  <div className="text-[11px] font-mono tabular-nums text-amber-300 mt-0.5">
-                    {pairAnalysis.current.inWindow ? `${pairAnalysis.current.latencyMs} ms` : '断开'}
+                  <div className="text-[10px] text-slate-500">RTT / 丢包</div>
+                  <div className="text-[10px] font-mono tabular-nums text-amber-300 mt-0.5 whitespace-nowrap">
+                    {pairAnalysis.current.inWindow
+                      ? `${pairAnalysis.current.rttMs}ms/${pairAnalysis.current.packetLossPct}%`
+                      : '断开/100%'}
                   </div>
                 </div>
               </div>
@@ -674,14 +743,16 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </button>
             </div>
 
-            {/* Dual Y-Axis Rate & Latency Curve */}
+            {/* Dual Y-Axis Asymmetric Uplink/Downlink & RTT Curve */}
             <div className="border border-[#1E2C44] rounded bg-[#0F1726] p-2.5">
               <div className="flex items-center justify-between text-[11px] mb-1.5">
-                <span className="font-medium text-slate-200">未来 95 分钟速率与时延曲线</span>
+                <span className="font-medium text-slate-200">未来 95 分钟上下行与 RTT 曲线</span>
                 <span className="text-[10px] font-mono">
-                  <span className="text-cyan-300">左:Mbps</span>
+                  <span className="text-emerald-400">上行</span>
                   <span className="text-slate-600 mx-1">/</span>
-                  <span className="text-amber-300">右:ms</span>
+                  <span className="text-cyan-300">下行</span>
+                  <span className="text-slate-600 mx-1">/</span>
+                  <span className="text-amber-300">RTT</span>
                 </span>
               </div>
               <div className="h-36 w-full">
@@ -691,7 +762,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <XAxis dataKey="timeLabel" tick={{ fill: '#64748B', fontSize: 9 }} axisLine={false} tickLine={false} interval={30} />
                     <YAxis
                       yAxisId="left"
-                      domain={[0, 960]}
+                      domain={[0, rateAxisMax]}
                       tick={{ fill: '#22D3EE', fontSize: 9 }}
                       axisLine={false}
                       tickLine={false}
@@ -699,7 +770,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <YAxis
                       yAxisId="right"
                       orientation="right"
-                      domain={[0, 16]}
+                      domain={[0, rttAxisMax]}
                       width={28}
                       tick={{ fill: '#F59E0B', fontSize: 9 }}
                       axisLine={false}
@@ -720,8 +791,18 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <Line
                       yAxisId="left"
                       type="monotone"
-                      dataKey="rateMbps"
-                      name="速率 (Mbps)"
+                      dataKey="uplinkMbps"
+                      name="上行 (Mbps)"
+                      stroke="#34D399"
+                      strokeWidth={1.5}
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                    <Line
+                      yAxisId="left"
+                      type="monotone"
+                      dataKey="downlinkMbps"
+                      name="下行 (Mbps)"
                       stroke="#22D3EE"
                       strokeWidth={1.8}
                       dot={false}
@@ -730,8 +811,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <Line
                       yAxisId="right"
                       type="monotone"
-                      dataKey="latencyMs"
-                      name="时延 (ms)"
+                      dataKey="rttMs"
+                      name="RTT (ms)"
                       stroke="#F59E0B"
                       strokeWidth={1.6}
                       dot={false}
@@ -742,7 +823,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 </ResponsiveContainer>
               </div>
               <p className="text-[10px] text-slate-500 mt-1">
-                默认按可见/邻接关系筛选计算，避免 180 星全量约 1.6 万对冗余计算。
+                {rainAttenuation
+                  ? '已开启降雨/遮挡衰减（速率×0.6，丢包+2.5%）。'
+                  : '左轴速率 Mbps（上行绿/下行青），右轴 RTT 时延 ms（琥珀）。'}
               </p>
             </div>
 
@@ -766,9 +849,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       <span className="text-slate-100">
                         {win.startLabel.slice(0, 5)}–{win.endLabel.slice(0, 5)}
                       </span>
-                      <span className="text-slate-400">{Math.max(1, Math.round(win.durationSec / 60))}分</span>
-                      <span className="text-emerald-400">最大{win.peakElevationDeg.toFixed(1)}°</span>
-                      <span className="text-cyan-300">{win.peakRateMbps}Mbps</span>
+                      <span className="text-emerald-400">{win.peakElevationDeg.toFixed(0)}°</span>
+                      <span className="text-cyan-300">
+                        {win.peakUplinkMbps}/{win.peakDownlinkMbps}
+                      </span>
+                      <span className="text-amber-300">{win.minRttMs}ms</span>
                     </div>
                   ))}
                 </div>
@@ -893,6 +978,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   <span className="text-[11px] text-emerald-400 shrink-0">在线</span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">{detailGround.roleDesc}</p>
+                {detailGround.kind === 'datacenter' && (
+                  <div className="px-2.5 py-1.5 rounded bg-violet-500/10 border border-violet-400/35 text-[10.5px] text-violet-200 leading-snug">
+                    链路语义：地面网络中转直达（不经卫星，作地面对照/兜底算力）
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div className="bg-[#070B12] border border-[#18253A] rounded p-2">
                     <div className="text-[10px] text-slate-500">地理坐标</div>

@@ -10,6 +10,7 @@ import {
   SatelliteServiceDef,
   SchedulerRequest,
   SelfCheckItem,
+  ServiceDeployPhase,
   SimSnapshot,
   StationFilterMode,
   TaskRecord,
@@ -21,12 +22,16 @@ import {
   ORBIT_PERIOD_SEC,
   TOTAL_SATELLITES,
   VM_SERVICES_POOL,
+  clientTypeToLinkProfile,
   createInitialGroundNodes,
 } from './data/geoAndConfig';
 import {
   buildConstellation,
+  computeProfiledLinkParams,
+  computeUploadTimeSec,
   createScheduledTask,
   findBestInitialVisiblePair,
+  findGatewayPassForSat,
   formatSimClock,
   pairKey,
   propagateSatellites,
@@ -91,13 +96,73 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTabId>('launch');
   const [bottomTab, setBottomTab] = useState<BottomTabId>('trace');
 
-  // Satellite Service Catalog state
+  // Satellite Service Catalog & weather attenuation state
   const [services, setServices] = useState<SatelliteServiceDef[]>(DEFAULT_SATELLITE_SERVICES);
   const [preselectedServiceId, setPreselectedServiceId] = useState<string | null>(null);
+  const [rainAttenuation, setRainAttenuation] = useState<boolean>(false);
 
-  // Upper-layer Resource Scheduler state (starts clean with zero preset scenarios)
+  // Upper-layer Resource Scheduler state: pre-seed 1~2 baseline ready services on physical/VM nodes
   const [activeRequest, setActiveRequest] = useState<SchedulerRequest | null>(null);
-  const [deployedServices, setDeployedServices] = useState<DeployedServiceRecord[]>([]);
+  const [deployedServices, setDeployedServices] = useState<DeployedServiceRecord[]>(() => {
+    const preSeeded: DeployedServiceRecord[] = [];
+    const physList = bootData.s0.filter((s) => s.tier === 'physical');
+    const vmList = bootData.s0.filter((s) => s.tier === 'vm').slice(0, 2);
+    const imgSvc = DEFAULT_SATELLITE_SERVICES.find((s) => s.id === 'svc-img-proc')!;
+    const objSvc = DEFAULT_SATELLITE_SERVICES.find((s) => s.id === 'svc-obj-detect')!;
+    const relaySvc = DEFAULT_SATELLITE_SERVICES.find((s) => s.id === 'svc-nb-relay')!;
+
+    let seq = 1;
+    const makeReady = (sat: SatelliteBase, svc: SatelliteServiceDef): DeployedServiceRecord => ({
+      id: `PRE-${String(seq++).padStart(3, '0')}`,
+      requestId: 'INIT-PRESTAGE',
+      nodeId: sat.id,
+      nodeLabel: sat.id,
+      nodeKind: sat.tier === 'physical' ? 'physical' : 'vm',
+      hardwareLabel:
+        sat.tier === 'physical' ? sat.physicalBinding?.vendorLabel ?? '物理板卡' : '虚拟化 VM',
+      serviceId: svc.id,
+      serviceName: svc.name,
+      imageRef: svc.imageRef,
+      mode: 'call_existing',
+      dispatchType: 'manual',
+      phase: 'ready',
+      phaseProgress: 100,
+      deployedAtSimSec: 0,
+      deployedAtLabel: formatSimClock(0),
+      windowStartSec: 420,
+      windowEndSec: 1620,
+      windowStartLabel: formatSimClock(420),
+      windowEndLabel: formatSimClock(1620),
+      linkMode: 'sat_access',
+      linkProfile: 'drone_sat',
+      peakRateMbps: 56,
+      uplinkMbps: 21,
+      downlinkMbps: 56,
+      oneWayPropMs: 3.1,
+      minLatencyMs: 34.5,
+      rttMs: 34.5,
+      packetLossPct: 1.4,
+      isPreExisting: true,
+      endpointLabel: `grpc://${
+        sat.physicalBinding?.internalIp ?? sat.vmBinding?.internalIp ?? '10.180.1.1'
+      }:${svc.defaultPort}/${svc.code.toLowerCase()}`,
+    });
+
+    if (physList[0]) {
+      preSeeded.push(makeReady(physList[0], imgSvc));
+      preSeeded.push(makeReady(physList[0], objSvc));
+    }
+    if (physList[1]) {
+      preSeeded.push(makeReady(physList[1], imgSvc));
+    }
+    if (vmList[0]) {
+      preSeeded.push(makeReady(vmList[0], imgSvc));
+    }
+    if (vmList[1]) {
+      preSeeded.push(makeReady(vmList[1], relaySvc));
+    }
+    return preSeeded;
+  });
   const [transfers, setTransfers] = useState<ClientTransferRecord[]>([]);
   const svcSeqRef = useRef(1);
   const frameSeqRef = useRef(1);
@@ -529,7 +594,7 @@ export default function App() {
     downloadJson(snapshot, `constellation-180-snapshot-${Date.now()}.json`);
   }, [ascendServers, physicalBoards, vmSats.length, softwareCount, faultedPairKeys, tasks]);
 
-  // Progress service deployment lifecycle & client data transfers smoothly
+  // Progress two-stage service prestage lifecycle (including waiting_gw_window auto-trigger) & data transfers
   const hasActiveDeployOrTransfer = useMemo(
     () =>
       deployedServices.some((s) => s.phase !== 'ready') ||
@@ -540,18 +605,39 @@ export default function App() {
   useEffect(() => {
     if (!hasActiveDeployOrTransfer) return;
     const id = window.setInterval(() => {
+      const currSim = simTimeRef.current;
+      const satMapNow = new Map(satsRef.current.map((s) => [s.id, s]));
       setDeployedServices((prev) =>
         prev.map((s) => {
           if (s.phase === 'ready') return s;
+          if (s.phase === 'waiting_gw_window') {
+            const sat = satMapNow.get(s.nodeId);
+            if (!sat) return s;
+            const gwCheck = findGatewayPassForSat(sat, groundRef.current, currSim, faultedKeysRef.current);
+            if (gwCheck.gwVisibleNow) {
+              return {
+                ...s,
+                phase: 'prestaging_via_gw',
+                phaseProgress: 16,
+                gwNodeId: gwCheck.visibleGwId,
+                gwNodeName: gwCheck.visibleGwName,
+              };
+            }
+            return {
+              ...s,
+              nextGwPassSec: gwCheck.nextGwPassSec,
+              nextGwPassName: gwCheck.nextGwPassName,
+            };
+          }
           const nextProg = Math.min(100, s.phaseProgress + 16);
-          const nextPhase: DeployedServiceRecord['phase'] =
+          const nextPhase: ServiceDeployPhase =
             nextProg >= 100
               ? 'ready'
               : nextProg >= 72
                 ? 'health_checking'
-                : nextProg >= 36
+                : nextProg >= 40
                   ? 'starting_container'
-                  : 'pulling_image';
+                  : 'prestaging_via_gw';
           return { ...s, phaseProgress: nextProg, phase: nextPhase };
         })
       );
@@ -580,18 +666,43 @@ export default function App() {
     return map;
   }, [deployedServices]);
 
-  const handleDeployService = useCallback(
+  const serviceStatusMap = useMemo(() => {
+    const map = new Map<string, ServiceDeployPhase>();
+    for (const svc of deployedServices) {
+      const key = `${svc.nodeId}::${svc.serviceId}`;
+      const existing = map.get(key);
+      // Prioritize ready status if multiple records exist for same node+service
+      if (existing !== 'ready') {
+        map.set(key, svc.phase);
+      }
+    }
+    return map;
+  }, [deployedServices]);
+
+  // Stage 1: Advance pre-staging deployment via gateway feeder link (strictly checks GW visibility)
+  const handlePrestageService = useCallback(
     (params: {
       candidate: ResourceCandidate;
       service: SatelliteServiceDef;
-      mode: 'deploy_new' | 'call_existing';
       dispatchType: 'manual' | 'smart';
     }) => {
-      const { candidate, service, mode, dispatchType } = params;
+      const { candidate, service, dispatchType } = params;
       if (!activeRequest) return;
-      const isInstant = mode === 'call_existing';
+      const sat = satsRef.current.find((s) => s.id === candidate.nodeId);
+      if (!sat) return;
+
+      const gwCheck = findGatewayPassForSat(
+        sat,
+        groundRef.current,
+        simTimeRef.current,
+        faultedKeysRef.current
+      );
+      const initialPhase: ServiceDeployPhase = gwCheck.gwVisibleNow
+        ? 'prestaging_via_gw'
+        : 'waiting_gw_window';
+
       const newSvc: DeployedServiceRecord = {
-        id: `SVC-${String(svcSeqRef.current++).padStart(3, '0')}`,
+        id: `PRE-${String(svcSeqRef.current++ + 10).padStart(3, '0')}`,
         requestId: activeRequest.id,
         nodeId: candidate.nodeId,
         nodeLabel: candidate.nodeLabel,
@@ -600,43 +711,56 @@ export default function App() {
         serviceId: service.id,
         serviceName: service.name,
         imageRef: service.imageRef,
-        mode,
+        mode: 'deploy_new',
         dispatchType,
-        phase: isInstant ? 'ready' : 'pulling_image',
-        phaseProgress: isInstant ? 100 : 12,
+        phase: initialPhase,
+        phaseProgress: gwCheck.gwVisibleNow ? 14 : 6,
         deployedAtSimSec: simTimeRef.current,
         deployedAtLabel: formatSimClock(simTimeRef.current),
         windowStartSec: candidate.overlapStartSec,
         windowEndSec: candidate.overlapEndSec,
         windowStartLabel: candidate.overlapStartLabel,
         windowEndLabel: candidate.overlapEndLabel,
-        peakRateMbps: candidate.peakRateMbps,
-        minLatencyMs: candidate.minLatencyMs,
-        endpointLabel:
-          candidate.nodeKind === 'ground'
-            ? `grpc://10.180.0.10:${service.defaultPort}/${service.code.toLowerCase()}`
-            : `grpc://${candidate.internalIp}:${service.defaultPort}/${service.code.toLowerCase()}`,
+        linkMode: candidate.linkMode,
+        linkProfile: candidate.linkProfile,
+        peakRateMbps: candidate.peakDownlinkMbps,
+        uplinkMbps: candidate.peakUplinkMbps,
+        downlinkMbps: candidate.peakDownlinkMbps,
+        oneWayPropMs: candidate.oneWayPropMs,
+        minLatencyMs: candidate.minRttMs,
+        rttMs: candidate.minRttMs,
+        packetLossPct: candidate.minPacketLossPct,
+        gwNodeId: gwCheck.visibleGwId,
+        gwNodeName: gwCheck.visibleGwName,
+        nextGwPassSec: gwCheck.nextGwPassSec,
+        nextGwPassName: gwCheck.nextGwPassName,
+        isPreExisting: false,
+        endpointLabel: `grpc://${candidate.internalIp}:${service.defaultPort}/${service.code.toLowerCase()}`,
       };
-      setDeployedServices((prev) => [newSvc, ...prev]);
 
-      // Sync newly deployed service label onto the underlying simulation satellite node
+      setDeployedServices((prev) => [
+        newSvc,
+        ...prev.filter((x) => !(x.nodeId === candidate.nodeId && x.serviceId === service.id && x.phase !== 'ready')),
+      ]);
+
+      // Sync deployed service label onto underlying satellite node
       if (candidate.nodeKind === 'physical' || candidate.nodeKind === 'vm') {
         setSats((prev) =>
-          prev.map((sat) => {
-            if (sat.id !== candidate.nodeId) return sat;
-            if (sat.tier === 'physical' && sat.physicalBinding) {
+          prev.map((item) => {
+            if (item.id !== candidate.nodeId) return item;
+            if (item.tier === 'physical' && item.physicalBinding) {
               return {
-                ...sat,
-                physicalBinding: { ...sat.physicalBinding, deployedService: service.name },
+                ...item,
+                physicalBinding: { ...item.physicalBinding, deployedService: service.name },
               };
             }
-            if (sat.tier === 'vm' && sat.vmBinding) {
+            if (item.tier === 'vm' && item.vmBinding) {
               return {
-                ...sat,
-                vmBinding: { ...sat.vmBinding, deployedService: service.name },
+                ...item,
+                vmBinding: { ...item.vmBinding, deployedService: service.name },
               };
             }
-            return sat;
+            return item;
           })
         );
       }
@@ -646,6 +770,7 @@ export default function App() {
 
   const handleSendClientData = useCallback(
     (serviceInstance: DeployedServiceRecord) => {
+      if (serviceInstance.phase !== 'ready') return;
       const seq = frameSeqRef.current++;
       const svcDef = services.find((s) => s.id === serviceInstance.serviceId);
       const frameSizeMb = activeRequest?.frameSizeMb ?? svcDef?.typicalSizeMb ?? 5.0;
@@ -653,6 +778,32 @@ export default function App() {
       const coordLabel = activeRequest
         ? `${activeRequest.lat.toFixed(2)}°N, ${activeRequest.lon.toFixed(2)}°E`
         : '-';
+      const effectiveProfile =
+        serviceInstance.linkMode === 'ground_relay'
+          ? 'ground_relay'
+          : activeRequest
+            ? clientTypeToLinkProfile(activeRequest.clientType)
+            : serviceInstance.linkProfile;
+
+      // Recompute live asymmetric metrics using current weather attenuation & link profile
+      const lParams =
+        serviceInstance.linkMode === 'ground_relay'
+          ? computeProfiledLinkParams(240, 90, 'ground_relay', true, false, false)
+          : computeProfiledLinkParams(
+              serviceInstance.oneWayPropMs * 299.792,
+              45,
+              effectiveProfile,
+              true,
+              false,
+              rainAttenuation
+            );
+
+      const uploadTimeSec = computeUploadTimeSec(
+        frameSizeMb,
+        lParams.uplinkMbps,
+        lParams.packetLossPct
+      );
+      const uploadTimeMs = Math.round(uploadTimeSec * 1000);
       const baseInfMs =
         svcDef?.estimatedLatencyMs ??
         (serviceInstance.nodeKind === 'ground'
@@ -666,12 +817,9 @@ export default function App() {
           : serviceInstance.nodeKind === 'vm'
             ? Math.round(baseInfMs * 1.25)
             : baseInfMs;
-      const transMs = Math.round(
-        serviceInstance.minLatencyMs * 2 +
-          ((frameSizeMb * 8) / Math.max(10, serviceInstance.peakRateMbps)) * 16 +
-          10
-      );
+      const totalMs = Math.round(uploadTimeMs + lParams.rttMs + infMs);
       const outputSizeKb = Math.max(4, Math.round(frameSizeMb * 6));
+
       const tr: ClientTransferRecord = {
         id: `FRM-${Date.now()}-${seq}`,
         serviceInstanceId: serviceInstance.id,
@@ -682,12 +830,20 @@ export default function App() {
         frameLabel: `FRAME-${String(seq).padStart(3, '0')}`,
         inputSizeMb: frameSizeMb,
         outputSizeKb,
-        uplinkRateMbps: serviceInstance.peakRateMbps,
+        linkMode: lParams.linkMode,
+        linkProfile: lParams.linkProfile,
+        uplinkRateMbps: lParams.uplinkMbps,
+        downlinkRateMbps: lParams.downlinkMbps,
+        oneWayPropMs: lParams.oneWayPropMs,
+        rttMs: lParams.rttMs,
+        packetLossPct: lParams.packetLossPct,
+        uploadTimeMs,
         inferenceMs: infMs,
-        totalMs: infMs + transMs,
+        totalMs,
         sentAtLabel: formatSimClock(simTimeRef.current),
-        resultSummary: `服务「${serviceInstance.serviceName}」已完成处理并返回结果（输出约 ${outputSizeKb} KB）。`,
+        resultSummary: `服务「${serviceInstance.serviceName}」已完成推理并返回结果（输出约 ${outputSizeKb} KB）。`,
         targetCoord: coordLabel,
+        prestageStatus: serviceInstance.phase,
         status: 'transferring',
         progress: 14,
       };
@@ -708,16 +864,96 @@ export default function App() {
         submitMode: serviceInstance.dispatchType === 'smart' ? 'auto' : 'manual',
         manualTargetId: serviceInstance.nodeId,
         frameSizeMb,
-        deployMode: serviceInstance.mode,
+        deployMode: serviceInstance.isPreExisting ? 'call_existing' : serviceInstance.mode,
+        prestageStatus: serviceInstance.phase,
+        gwNodeName: serviceInstance.gwNodeName,
+        clientCoord: activeRequest ? { lat: activeRequest.lat, lon: activeRequest.lon } : undefined,
+        linkProfileOverride: effectiveProfile,
+        rainAttenuation,
         sats: satsRef.current,
         groundNodes: groundRef.current,
         simSec: simTimeRef.current,
-        faultedPairKeys,
+        faultedPairKeys: faultedKeysRef.current,
       });
       setTasks((prev) => [task, ...prev].slice(0, 30));
       setSelectedTraceId(task.traceId);
     },
-    [activeRequest, services, faultedPairKeys]
+    [activeRequest, services, rainAttenuation]
+  );
+
+  // Stage 2: Direct call on an already-ready service node
+  const handleCallReadyService = useCallback(
+    (params: {
+      candidate: ResourceCandidate;
+      service: SatelliteServiceDef;
+      dispatchType: 'manual' | 'smart';
+    }) => {
+      const { candidate, service, dispatchType } = params;
+      if (!activeRequest) return;
+      if (candidate.prestageStatus !== 'ready') return;
+
+      const existing = deployedServices.find(
+        (s) => s.nodeId === candidate.nodeId && s.serviceId === service.id && s.phase === 'ready'
+      );
+      if (existing) {
+        const synced: DeployedServiceRecord = {
+          ...existing,
+          dispatchType,
+          windowStartSec: candidate.overlapStartSec,
+          windowEndSec: candidate.overlapEndSec,
+          windowStartLabel: candidate.overlapStartLabel,
+          windowEndLabel: candidate.overlapEndLabel,
+          uplinkMbps: candidate.peakUplinkMbps,
+          downlinkMbps: candidate.peakDownlinkMbps,
+          peakRateMbps: candidate.peakDownlinkMbps,
+          oneWayPropMs: candidate.oneWayPropMs,
+          rttMs: candidate.minRttMs,
+          minLatencyMs: candidate.minRttMs,
+          packetLossPct: candidate.minPacketLossPct,
+        };
+        handleSendClientData(synced);
+        return;
+      }
+
+      // Beijing Ground Center is always ready for direct terrestrial relay calls
+      if (candidate.linkMode === 'ground_relay') {
+        const dcSvc: DeployedServiceRecord = {
+          id: `DC-${String(svcSeqRef.current++).padStart(3, '0')}`,
+          requestId: activeRequest.id,
+          nodeId: candidate.nodeId,
+          nodeLabel: candidate.nodeLabel,
+          nodeKind: 'ground',
+          hardwareLabel: candidate.hardwareLabel,
+          serviceId: service.id,
+          serviceName: service.name,
+          imageRef: service.imageRef,
+          mode: 'call_existing',
+          dispatchType,
+          phase: 'ready',
+          phaseProgress: 100,
+          deployedAtSimSec: simTimeRef.current,
+          deployedAtLabel: formatSimClock(simTimeRef.current),
+          windowStartSec: candidate.overlapStartSec,
+          windowEndSec: candidate.overlapEndSec,
+          windowStartLabel: candidate.overlapStartLabel,
+          windowEndLabel: candidate.overlapEndLabel,
+          linkMode: 'ground_relay',
+          linkProfile: 'ground_relay',
+          peakRateMbps: candidate.peakDownlinkMbps,
+          uplinkMbps: candidate.peakUplinkMbps,
+          downlinkMbps: candidate.peakDownlinkMbps,
+          oneWayPropMs: candidate.oneWayPropMs,
+          minLatencyMs: candidate.minRttMs,
+          rttMs: candidate.minRttMs,
+          packetLossPct: candidate.minPacketLossPct,
+          isPreExisting: true,
+          endpointLabel: `grpc://10.180.0.10:${service.defaultPort}/${service.code.toLowerCase()}`,
+        };
+        setDeployedServices((prev) => [dcSvc, ...prev]);
+        handleSendClientData(dcSvc);
+      }
+    },
+    [activeRequest, deployedServices, handleSendClientData]
   );
 
   const handleLocateInSim = useCallback(
@@ -779,12 +1015,16 @@ export default function App() {
           simTimeSec={simTimeSec}
           faultedPairKeys={faultedPairKeys}
           deployedNodeServices={deployedNodeServices}
+          serviceStatusMap={serviceStatusMap}
           deployedServices={deployedServices}
           transfers={transfers}
           activeRequest={activeRequest}
           preselectedServiceId={preselectedServiceId}
+          rainAttenuation={rainAttenuation}
+          onToggleRainAttenuation={() => setRainAttenuation((v) => !v)}
           onSubmitRequestQuery={setActiveRequest}
-          onDeployService={handleDeployService}
+          onPrestageService={handlePrestageService}
+          onCallReadyService={handleCallReadyService}
           onSendClientData={handleSendClientData}
           onLocateInSim={handleLocateInSim}
           onJumpToSimTime={(sec) => handleJumpToSimTime(sec)}
@@ -837,6 +1077,8 @@ export default function App() {
                 onToggleStationFilterHighlight={() => setStationFilterHighlight((v) => !v)}
                 stationSummaries={stationSummaries}
                 onJumpToSimTime={handleJumpToSimTime}
+                rainAttenuation={rainAttenuation}
+                onToggleRainAttenuation={() => setRainAttenuation((v) => !v)}
               />
             </div>
           </main>

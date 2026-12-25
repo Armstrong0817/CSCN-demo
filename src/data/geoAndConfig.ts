@@ -1,4 +1,11 @@
-import { GroundNode, SatelliteServiceDef, TerminalId } from '../types/sim';
+import {
+  GroundNode,
+  LinkProfileDef,
+  LinkProfileId,
+  SatelliteServiceDef,
+  SchedulerRequest,
+  TerminalId,
+} from '../types/sim';
 
 export const TOTAL_SATELLITES = 180;
 export const ORBIT_PLANES = 6;
@@ -7,6 +14,86 @@ export const ORBIT_PERIOD_SEC = 5700; // ~95 min LEO orbit
 export const ORBIT_ALTITUDE_KM = 550;
 export const MAX_VIS_DISTANCE_KM = 2200; // LEO 550km typical slant range threshold
 export const MIN_ELEVATION_DEG = 10;
+
+export const RAIN_WEATHER_FACTOR = 0.6;
+export const RAIN_LOSS_BONUS_PCT = 2.5;
+
+export const LINK_PROFILES: Record<LinkProfileId, LinkProfileDef> = {
+  phone_sat: {
+    id: 'phone_sat',
+    label: '移动终端直连（用户接入）',
+    shortLabel: '手机直连',
+    peakUpMbps: 2.0,
+    peakDownMbps: 5.0,
+    baseOverheadMs: 30,
+    lowElevPenaltyMs: 35,
+    baseLossPct: 1.0,
+    lowElevLossPct: 5.0,
+    description: '典型上行 0.2~2.0 / 下行 0.5~5.0 Mbps，RTT 35~85 ms',
+  },
+  drone_sat: {
+    id: 'drone_sat',
+    label: '无人机终端（用户接入）',
+    shortLabel: '无人机接入',
+    peakUpMbps: 30,
+    peakDownMbps: 80,
+    baseOverheadMs: 20,
+    lowElevPenaltyMs: 25,
+    baseLossPct: 0.5,
+    lowElevLossPct: 3.0,
+    description: '典型上行 5~30 / 下行 15~80 Mbps，RTT 25~65 ms',
+  },
+  pc_sat: {
+    id: 'pc_sat',
+    label: 'PC 终端（用户接入）',
+    shortLabel: 'PC 接入',
+    peakUpMbps: 40,
+    peakDownMbps: 200,
+    baseOverheadMs: 20,
+    lowElevPenaltyMs: 25,
+    baseLossPct: 0.3,
+    lowElevLossPct: 2.5,
+    description: '典型上行 10~40 / 下行 50~200 Mbps，RTT 25~60 ms',
+  },
+  gw_sat: {
+    id: 'gw_sat',
+    label: '信关站馈电/部署链路',
+    shortLabel: '信关馈电',
+    peakUpMbps: 600,
+    peakDownMbps: 600,
+    baseOverheadMs: 15,
+    lowElevPenaltyMs: 15,
+    baseLossPct: 0.1,
+    lowElevLossPct: 1.0,
+    description: '典型上下行 150~600 Mbps，RTT 20~50 ms',
+  },
+  ground_relay: {
+    id: 'ground_relay',
+    label: '地面网络中转直达',
+    shortLabel: '地面中转',
+    peakUpMbps: 150,
+    peakDownMbps: 320,
+    baseOverheadMs: 18,
+    lowElevPenaltyMs: 0,
+    baseLossPct: 0.2,
+    lowElevLossPct: 0,
+    description: '稳定基线：上行 50~200 / 下行 100~500 Mbps，RTT 15~40 ms',
+  },
+};
+
+export function clientTypeToLinkProfile(
+  clientType: SchedulerRequest['clientType']
+): LinkProfileId {
+  if (clientType === 'mobile') return 'phone_sat';
+  if (clientType === 'pc') return 'pc_sat';
+  return 'drone_sat';
+}
+
+export function terminalIdToLinkProfile(terminalId: TerminalId): LinkProfileId {
+  if (terminalId === 'term-phone') return 'phone_sat';
+  if (terminalId === 'term-pc') return 'pc_sat';
+  return 'drone_sat';
+}
 
 export function createInitialGroundNodes(ascendServers: 1 | 2): GroundNode[] {
   return [

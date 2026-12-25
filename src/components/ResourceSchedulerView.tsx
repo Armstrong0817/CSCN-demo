@@ -11,10 +11,11 @@ import {
   Clock,
   X,
   Download,
-  RefreshCw,
   AlertTriangle,
   Boxes,
   ArrowRight,
+  PlayCircle,
+  Radio,
 } from 'lucide-react';
 import {
   ClientTransferRecord,
@@ -24,9 +25,12 @@ import {
   SatelliteBase,
   SatelliteServiceDef,
   SchedulerRequest,
+  ServiceDeployPhase,
   SmartPolicyId,
 } from '../types/sim';
+import { LINK_PROFILES } from '../data/geoAndConfig';
 import {
+  computeUploadTimeSec,
   formatSimClock,
   queryAreaAvailableResources,
 } from '../engine/constellation';
@@ -38,15 +42,22 @@ interface ResourceSchedulerViewProps {
   simTimeSec: number;
   faultedPairKeys: Set<string>;
   deployedNodeServices: Map<string, Set<string>>;
+  serviceStatusMap: Map<string, ServiceDeployPhase>;
   deployedServices: DeployedServiceRecord[];
   transfers: ClientTransferRecord[];
   activeRequest: SchedulerRequest | null;
   preselectedServiceId?: string | null;
+  rainAttenuation: boolean;
+  onToggleRainAttenuation: () => void;
   onSubmitRequestQuery: (req: SchedulerRequest) => void;
-  onDeployService: (params: {
+  onPrestageService: (params: {
     candidate: ResourceCandidate;
     service: SatelliteServiceDef;
-    mode: 'deploy_new' | 'call_existing';
+    dispatchType: 'manual' | 'smart';
+  }) => void;
+  onCallReadyService: (params: {
+    candidate: ResourceCandidate;
+    service: SatelliteServiceDef;
     dispatchType: 'manual' | 'smart';
   }) => void;
   onSendClientData: (serviceInstance: DeployedServiceRecord) => void;
@@ -55,28 +66,30 @@ interface ResourceSchedulerViewProps {
   onOpenServicesCatalog: () => void;
 }
 
-const PHASE_LABEL: Record<DeployedServiceRecord['phase'], string> = {
-  pulling_image: '下发镜像与配置',
-  starting_container: '拉起服务容器',
-  health_checking: '健康检查',
-  ready: '服务就绪',
+const PHASE_LABEL: Record<ServiceDeployPhase, string> = {
+  unprepared: '未部署',
+  waiting_gw_window: '等待信关站可见窗口',
+  prestaging_via_gw: '经信关站预置镜像',
+  starting_container: '星上拉起服务容器',
+  health_checking: '星上健康检查',
+  ready: '已就绪 · 可直接调用',
 };
 
-const SMART_POLICIES: Array<{ id: SmartPolicyId; label: string; desc: string }> = [
-  { id: 'balanced', label: '综合均衡', desc: '兼顾时间窗覆盖率、链路速率、硬件匹配与节点负载。' },
-  { id: 'latency', label: '最低时延优先', desc: '优先选择当前可见且时延最低、覆盖率高的节点。' },
-  { id: 'onboard_first', label: '星上就近优先', desc: '优先将服务调度至过境物理板卡或 VM 卫星节点。' },
-  { id: 'reuse_service', label: '复用已有服务优先', desc: '优先命中已运行同名服务的节点以跳过拉起耗时。' },
+const SMART_POLICIES: Array<{ id: SmartPolicyId; label: string }> = [
+  { id: 'balanced', label: '综合均衡（优先就绪）' },
+  { id: 'latency', label: '最低 RTT 时延优先' },
+  { id: 'onboard_first', label: '星上就近优先' },
+  { id: 'reuse_service', label: '复用已 ready 实例' },
 ];
 
 const CLIENT_TYPE_OPTIONS: Array<{
   id: SchedulerRequest['clientType'];
   label: string;
 }> = [
-  { id: 'uav', label: '无人机' },
-  { id: 'pc', label: 'PC 终端' },
-  { id: 'mobile', label: '移动终端' },
-  { id: 'custom', label: '自定义' },
+  { id: 'uav', label: '无人机 (30/80 Mbps)' },
+  { id: 'pc', label: 'PC 终端 (40/200 Mbps)' },
+  { id: 'mobile', label: '移动终端 (2/5 Mbps)' },
+  { id: 'custom', label: '自定义 (30/80 Mbps)' },
 ];
 
 function downloadJson(data: unknown, filename: string) {
@@ -100,12 +113,16 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
   simTimeSec,
   faultedPairKeys,
   deployedNodeServices,
+  serviceStatusMap,
   deployedServices,
   transfers,
   activeRequest,
   preselectedServiceId,
+  rainAttenuation,
+  onToggleRainAttenuation,
   onSubmitRequestQuery,
-  onDeployService,
+  onPrestageService,
+  onCallReadyService,
   onSendClientData,
   onLocateInSim,
   onJumpToSimTime,
@@ -113,7 +130,6 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
 }) => {
   const enabledServices = useMemo(() => services.filter((s) => s.enabled), [services]);
 
-  // Request draft form state (strictly neutral, zero presets)
   const [clientId, setClientId] = useState<string>(activeRequest?.clientId ?? 'UAV-01');
   const [clientType, setClientType] = useState<SchedulerRequest['clientType']>(
     activeRequest?.clientType ?? 'uav'
@@ -141,7 +157,6 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
   );
   const [formError, setFormError] = useState('');
 
-  // Sync when arriving from Services catalog or Simulation right panel
   useEffect(() => {
     if (preselectedServiceId && services.some((s) => s.id === preselectedServiceId)) {
       setDraftServiceId(preselectedServiceId);
@@ -162,7 +177,6 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
     setDraftEndMin(String(Math.floor(activeRequest.endSec / 60)));
   }, [activeRequest]);
 
-  // Decision mode & filters
   const [dispatchTab, setDispatchTab] = useState<'manual' | 'smart'>('manual');
   const [smartPolicy, setSmartPolicy] = useState<SmartPolicyId>('balanced');
   const [compliantOnly, setCompliantOnly] = useState<boolean>(true);
@@ -189,15 +203,19 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
       simSec: simTimeSec,
       faultedPairKeys,
       deployedNodeServices,
+      serviceStatusMap,
+      rainAttenuation,
       policy: smartPolicy,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activeRequest,
     activeService,
-    Math.floor(simTimeSec / 10),
+    Math.floor(simTimeSec / 5),
     faultedPairKeys,
     deployedNodeServices,
+    serviceStatusMap,
+    rainAttenuation,
     smartPolicy,
     sats.length,
     groundNodes,
@@ -292,21 +310,10 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
     onSubmitRequestQuery(req);
   };
 
-  const handleDeployClick = (mode: 'deploy_new' | 'call_existing') => {
-    if (!pickedCandidate || !activeService) return;
-    if (!pickedCandidate.deployable || !pickedCandidate.meetsHardwareReq) return;
-    onDeployService({
-      candidate: pickedCandidate,
-      service: activeService,
-      mode,
-      dispatchType: dispatchTab,
-    });
-  };
-
   const isInstanceInWindow = useMemo(() => {
     if (!activeInstance) return false;
     return (
-      activeInstance.nodeKind === 'ground' ||
+      activeInstance.linkMode === 'ground_relay' ||
       (simTimeSec >= activeInstance.windowStartSec && simTimeSec <= activeInstance.windowEndSec)
     );
   }, [activeInstance, simTimeSec]);
@@ -315,6 +322,7 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
     if (!activeRequest || !activeService) return null;
     return {
       interface: 'SIM_180.QueryAreaTimeWindowResources',
+      rainAttenuation,
       request: {
         requestId: activeRequest.id,
         clientId: activeRequest.clientId,
@@ -337,27 +345,52 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
       },
       simulationTime: `T+${formatSimClock(simTimeSec)}`,
       totalCandidates: allCandidates.length,
-      compliantCandidates: allCandidates.filter((c) => c.meetsHardwareReq).length,
+      readyCandidates: allCandidates.filter((c) => c.meetsHardwareReq && c.prestageStatus === 'ready').length,
       resources: allCandidates.map((c) => ({
         nodeId: c.nodeId,
         nodeKind: c.nodeKind,
         hardware: c.hardwareLabel,
         memoryGb: c.memoryGb,
         meetsHardwareReq: c.meetsHardwareReq,
-        overlapWindow: `${c.overlapStartLabel}~${c.overlapEndLabel}`,
+        linkMode: c.linkMode,
+        linkProfile: c.linkProfile,
+        uplinkMbps: c.peakUplinkMbps,
+        downlinkMbps: c.peakDownlinkMbps,
+        oneWayPropMs: c.oneWayPropMs,
+        rttMs: c.minRttMs,
+        packetLossPct: c.minPacketLossPct,
+        estimatedUploadSec: Number(
+          computeUploadTimeSec(activeRequest.frameSizeMb, c.peakUplinkMbps, c.minPacketLossPct).toFixed(2)
+        ),
+        prestageStatus: c.prestageStatus,
+        gwVisibleNow: c.gwVisibleNow,
+        visibleGwName: c.visibleGwName ?? null,
+        overlapWindow: c.linkMode === 'ground_relay' ? '常驻可达' : `${c.overlapStartLabel}~${c.overlapEndLabel}`,
         overlapRatioPct: c.overlapRatioPct,
         peakElevationDeg: c.peakElevationDeg,
-        peakRateMbps: c.peakRateMbps,
-        minLatencyMs: c.minLatencyMs,
-        hasExistingService: c.hasExistingService,
         score: c.scores.total,
       })),
     };
-  }, [activeRequest, activeService, simTimeSec, allCandidates]);
+  }, [activeRequest, activeService, simTimeSec, allCandidates, rainAttenuation]);
+
+  const canPrestagePicked = Boolean(
+    pickedCandidate &&
+      pickedCandidate.deployable &&
+      pickedCandidate.meetsHardwareReq &&
+      pickedCandidate.linkMode !== 'ground_relay' &&
+      (pickedCandidate.prestageStatus === 'unprepared' || pickedCandidate.prestageStatus === 'waiting_gw_window')
+  );
+
+  const canCallPicked = Boolean(
+    pickedCandidate &&
+      pickedCandidate.deployable &&
+      pickedCandidate.meetsHardwareReq &&
+      pickedCandidate.prestageStatus === 'ready'
+  );
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[320px_1fr_350px] bg-[#070B12] overflow-y-auto lg:overflow-hidden">
-      {/* COLUMN 1: REAL CLIENT SERVICE REQUEST FORM (NO PRESETS) */}
+    <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[310px_1fr_360px] bg-[#070B12] overflow-y-auto lg:overflow-hidden">
+      {/* COLUMN 1: REAL CLIENT SERVICE REQUEST FORM */}
       <section className="flex flex-col border-b lg:border-b-0 lg:border-r border-[#1E2C44] bg-[#0B111C] min-h-0">
         <div className="shrink-0 flex items-center justify-between px-3.5 h-10 bg-[#080D16] border-b border-[#1E2C44]">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
@@ -377,33 +410,31 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
 
           {/* Client Identity */}
           <div className="rounded bg-[#0F1726] border border-[#1E2C44] p-3 space-y-2.5">
-            <div className="text-[11px] font-semibold text-slate-200">1. 客户端标识</div>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="space-y-1">
-                <span className="text-[11px] text-slate-400">客户端 ID</span>
-                <input
-                  type="text"
-                  value={clientId}
-                  onChange={(e) => setClientId(e.target.value)}
-                  placeholder="如 UAV-01"
-                  className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] text-slate-400">终端类型</span>
-                <select
-                  value={clientType}
-                  onChange={(e) => setClientType(e.target.value as SchedulerRequest['clientType'])}
-                  className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
-                >
-                  {CLIENT_TYPE_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            <div className="text-[11px] font-semibold text-slate-200">1. 客户端与链路模型</div>
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-400">客户端 ID</span>
+              <input
+                type="text"
+                value={clientId}
+                onChange={(e) => setClientId(e.target.value)}
+                placeholder="如 UAV-01"
+                className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-400">终端类型（自动匹配链路参数）</span>
+              <select
+                value={clientType}
+                onChange={(e) => setClientType(e.target.value as SchedulerRequest['clientType'])}
+                className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+              >
+                {CLIENT_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
 
           {/* Target Coordinate */}
@@ -526,21 +557,21 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                 onClick={() => handleSetWindowFromNow(15)}
                 className="flex-1 h-6 rounded bg-[#080D16] border border-[#1E2C44] text-slate-300 hover:border-cyan-400/50 cursor-pointer"
               >
-                此刻起 15 分
+                15 分
               </button>
               <button
                 type="button"
                 onClick={() => handleSetWindowFromNow(30)}
                 className="flex-1 h-6 rounded bg-[#080D16] border border-[#1E2C44] text-slate-300 hover:border-cyan-400/50 cursor-pointer"
               >
-                此刻起 30 分
+                30 分
               </button>
               <button
                 type="button"
                 onClick={() => handleSetWindowFromNow(60)}
                 className="flex-1 h-6 rounded bg-[#080D16] border border-[#1E2C44] text-slate-300 hover:border-cyan-400/50 cursor-pointer"
               >
-                此刻起 60 分
+                60 分
               </button>
             </div>
           </div>
@@ -555,9 +586,8 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
         </form>
       </section>
 
-      {/* COLUMN 2: AVAILABLE RESOURCE LIST & DISPATCH DECISION */}
+      {/* COLUMN 2: AVAILABLE RESOURCE LIST & TWO-STAGE DISPATCH DECISION */}
       <section className="flex flex-col border-b lg:border-b-0 lg:border-r border-[#1E2C44] bg-[#070B12] min-h-0">
-        {/* Header with Manual / Smart Tabs */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 h-10 bg-[#080D16] border-b border-[#1E2C44]">
           <div className="flex items-center gap-1 h-full">
             <button
@@ -584,24 +614,34 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
             </button>
           </div>
 
-          {activeRequest && (
-            <button
-              onClick={() => setShowJsonModal(true)}
-              className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#0F1726] border border-[#243652] text-[10.5px] text-slate-300 hover:border-cyan-400/50 cursor-pointer whitespace-nowrap"
-            >
-              <FileJson className="w-3 h-3 text-cyan-300" />
-              <span>仿真回传报文</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2.5">
+            <label className="inline-flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={rainAttenuation}
+                onChange={onToggleRainAttenuation}
+                className="accent-amber-400 cursor-pointer"
+              />
+              <span>降雨衰减</span>
+            </label>
+            {activeRequest && (
+              <button
+                onClick={() => setShowJsonModal(true)}
+                className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#0F1726] border border-[#243652] text-[10.5px] text-slate-300 hover:border-cyan-400/50 cursor-pointer whitespace-nowrap"
+              >
+                <FileJson className="w-3 h-3 text-cyan-300" />
+                <span>回传报文</span>
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Body */}
         {!activeRequest || !activeService ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-2.5 text-slate-400">
             <Radar className="w-8 h-8 text-slate-600" />
             <div className="text-sm font-medium text-slate-300">尚未发起资源查询</div>
             <p className="text-xs max-w-md leading-relaxed text-slate-500">
-              请在左侧填写客户端 ID、自身地理坐标、需要调用的卫星服务及服务时间段，然后点击「查询过境可用资源」，系统将实时检索 180 颗低轨卫星与地面中心在该时空窗口内的可用算力清单。
+              请在左侧填写客户端 ID、终端类型、地理坐标、所需服务及服务时间段，然后点击「查询过境可用资源」。系统将区分已就绪可直接调用的实例与需提前经信关站预置部署的卫星节点。
             </p>
           </div>
         ) : (
@@ -615,9 +655,7 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                   ({activeRequest.lat.toFixed(1)}°N, {activeRequest.lon.toFixed(1)}°E)
                 </span>
                 <span className="text-[#263854]">·</span>
-                <span className="text-slate-100 font-sans font-medium">
-                  {activeService.name}
-                </span>
+                <span className="text-slate-100 font-sans font-medium">{activeService.name}</span>
                 <span className="text-[#263854]">·</span>
                 <span className="text-amber-300 tabular-nums">
                   T+{activeRequest.startLabel.slice(0, 5)}~T+{activeRequest.endLabel.slice(0, 5)}
@@ -646,27 +684,26 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
               </div>
             </div>
 
-            {/* Smart Policy Banner */}
             {dispatchTab === 'smart' && (
-              <div className="shrink-0 px-4 py-2.5 bg-[#0F1726] border-b border-[#1E2C44] space-y-2">
+              <div className="shrink-0 px-4 py-2 bg-[#0F1726] border-b border-[#1E2C44] space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-amber-200 font-medium">
-                    智能策略评分引擎（预留扩展接口）
+                    智能策略评分引擎（优先选中已预置 ready 实例）
                   </span>
-                  <span className="text-slate-500">当前为前端多因子打分演示模型</span>
+                  <span className="text-slate-500">预留扩展接口</span>
                 </div>
                 <div className="grid grid-cols-2 xl:grid-cols-4 gap-1.5">
                   {SMART_POLICIES.map((p) => (
                     <button
                       key={p.id}
                       onClick={() => setSmartPolicy(p.id)}
-                      className={`text-left px-2.5 py-1.5 rounded border text-[11px] transition-colors cursor-pointer ${
+                      className={`text-left px-2 py-1.5 rounded border text-[10.5px] transition-colors cursor-pointer ${
                         smartPolicy === p.id
                           ? 'bg-amber-500/15 border-amber-400/55 text-amber-100 font-medium'
                           : 'bg-[#080D16] border-[#1E2C44] text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      <div>{p.label}</div>
+                      {p.label}
                     </button>
                   ))}
                 </div>
@@ -681,23 +718,20 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                     在 T+{activeRequest.startLabel.slice(0, 5)} ~ T+{activeRequest.endLabel.slice(0, 5)} 期间，
                     坐标 ({activeRequest.lat.toFixed(1)}°N, {activeRequest.lon.toFixed(1)}°E) 上空暂无满足条件的过境资源。
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    可尝试拉大服务时间段、取消「仅看满足硬件要求」，或检查该服务的兼容节点类型配置。
-                  </div>
                 </div>
               ) : (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="sticky top-0 z-10 bg-[#0B111C] border-b border-[#1E2C44] text-[10.5px] text-slate-400">
                     <tr>
-                      <th className="py-2 px-3 font-medium">节点 / 硬件规格</th>
-                      <th className="py-2 px-2 font-medium">重叠过境窗口</th>
-                      <th className="py-2 px-2 font-medium">覆盖率</th>
-                      <th className="py-2 px-2 font-medium">仰角 / 速率 / 时延</th>
-                      <th className="py-2 px-2 font-medium">服务状态</th>
+                      <th className="py-2 px-3 font-medium">节点 / 链路语义</th>
+                      <th className="py-2 px-2 font-medium">重叠窗口 / 覆盖率</th>
+                      <th className="py-2 px-2 font-medium">上/下行 Mbps</th>
+                      <th className="py-2 px-2 font-medium">RTT / 丢包</th>
+                      <th className="py-2 px-2 font-medium">预置部署状态</th>
                       {dispatchTab === 'smart' && (
                         <th className="py-2 px-2 font-medium text-right">评分</th>
                       )}
-                      <th className="py-2 px-3 font-medium text-right">操作</th>
+                      <th className="py-2 px-3 font-medium text-right">定位</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#152033]">
@@ -705,6 +739,8 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                       const isPicked = pickedCandidate?.nodeId === cand.nodeId;
                       const isTop = topSmartCandidate?.nodeId === cand.nodeId;
                       const disabledRow = !cand.deployable || !cand.meetsHardwareReq;
+                      const isReady = cand.prestageStatus === 'ready';
+                      const isWaitingGw = cand.prestageStatus === 'waiting_gw_window';
                       return (
                         <tr
                           key={cand.nodeId}
@@ -721,61 +757,78 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                                 : 'hover:bg-[#0D1625] cursor-pointer'
                           }`}
                         >
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
+                          <td className="py-2.5 px-3">
+                            <div className="flex items-center gap-1.5 whitespace-nowrap">
                               <span className="font-mono font-semibold text-slate-100">
                                 {cand.nodeLabel}
                               </span>
+                              <span className="text-[10.5px] text-slate-400">
+                                {cand.hardwareLabel}
+                                {cand.memoryGb > 0 ? ` · ${cand.memoryGb}GB` : ''}
+                              </span>
                               {dispatchTab === 'smart' && isTop && !disabledRow && (
-                                <span className="text-[10px] text-amber-300 font-medium">
-                                  推荐
-                                </span>
+                                <span className="text-[10px] text-amber-300 font-medium">推荐</span>
                               )}
                             </div>
-                            <div className="text-[10.5px] text-slate-400 mt-0.5">
-                              {cand.hardwareLabel}
-                              {cand.memoryGb > 0 ? ` · ${cand.memoryGb}GB` : ''}
+                            <div className="text-[10px] mt-0.5 text-slate-500">
+                              {cand.linkMode === 'ground_relay' ? (
+                                <span className="text-violet-300/90">
+                                  地面网络中转直达（不经卫星，作地面对照/兜底算力）
+                                </span>
+                              ) : (
+                                <span>
+                                  受卫星过境可见窗口约束 ·{' '}
+                                  {cand.gwVisibleNow
+                                    ? `信关站 [${cand.visibleGwName}] 当前可见`
+                                    : '当前无信关站可见'}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="py-2.5 px-2 font-mono tabular-nums text-[11px] whitespace-nowrap">
                             <div className="text-slate-100">
-                              {cand.nodeKind === 'ground'
-                                ? '全时段可达'
+                              {cand.linkMode === 'ground_relay'
+                                ? '常驻可达'
                                 : `T+${cand.overlapStartLabel.slice(0, 5)}–${cand.overlapEndLabel.slice(0, 5)}`}
                             </div>
-                            <div className="text-[10px] text-slate-500">
-                              {cand.inWindowNow ? (
-                                <span className="text-emerald-400">当前在窗内</span>
-                              ) : (
-                                `${Math.max(1, Math.round(cand.durationSec / 60))} 分钟 · 约 ${cand.waitMinutes} 分后到达`
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">
-                            <div className="text-cyan-300 font-medium">
+                            <div className="text-[10px] text-cyan-300">
                               {cand.overlapRatioPct}%
+                              {cand.linkMode === 'sat_access' ? ` · 仰角 ${cand.peakElevationDeg}°` : ''}
                             </div>
                           </td>
                           <td className="py-2.5 px-2 font-mono tabular-nums text-[11px] whitespace-nowrap">
-                            <div className="text-slate-200">
-                              {cand.nodeKind === 'ground' ? '-' : `${cand.peakElevationDeg}°`} /{' '}
-                              <span className={cand.linkFaulted ? 'text-rose-400' : 'text-cyan-300'}>
-                                {cand.peakRateMbps}Mbps
-                              </span>
+                            <div className={cand.linkFaulted ? 'text-rose-400' : 'text-emerald-300'}>
+                              ↑ {cand.peakUplinkMbps}
                             </div>
-                            <div className="text-[10px] text-amber-300">
-                              {cand.linkFaulted ? '模拟断链' : `${cand.minLatencyMs}ms`}
+                            <div className={cand.linkFaulted ? 'text-rose-400' : 'text-cyan-300'}>
+                              ↓ {cand.peakDownlinkMbps}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-2 font-mono tabular-nums text-[11px] whitespace-nowrap">
+                            <div className="text-amber-300">
+                              {cand.linkFaulted ? '断开' : `${cand.minRttMs} ms`}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              丢包 {cand.minPacketLossPct}%
                             </div>
                           </td>
                           <td className="py-2.5 px-2 text-[11px] whitespace-nowrap">
                             {!cand.deployable ? (
                               <span className="text-slate-500">纯软仿无算力</span>
                             ) : !cand.meetsHardwareReq ? (
-                              <span className="text-rose-400">硬件/显存不满足</span>
-                            ) : cand.hasExistingService ? (
-                              <span className="text-emerald-400">已运行同类 · 可复用</span>
+                              <span className="text-rose-400">硬件/显存不足</span>
+                            ) : isReady ? (
+                              <span className="text-emerald-400 font-medium">
+                                已就绪 · 可直接调用
+                              </span>
+                            ) : isWaitingGw ? (
+                              <span className="text-amber-300">等待信关站可见窗口</span>
+                            ) : cand.prestageStatus !== 'unprepared' ? (
+                              <span className="text-cyan-300">
+                                {PHASE_LABEL[cand.prestageStatus]}
+                              </span>
                             ) : (
-                              <span className="text-amber-300">待部署 · 可启动</span>
+                              <span className="text-slate-400">未部署（需预置）</span>
                             )}
                           </td>
                           {dispatchTab === 'smart' && (
@@ -790,13 +843,13 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                                 e.stopPropagation();
                                 onLocateInSim(
                                   cand.nodeId,
-                                  cand.nodeKind === 'ground' ? undefined : cand.overlapStartSec
+                                  cand.linkMode === 'ground_relay' ? undefined : cand.overlapStartSec
                                 );
                               }}
                               className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#0F1726] border border-[#243652] text-[10.5px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200 cursor-pointer"
                             >
                               <MapPin className="w-3 h-3" />
-                              <span>定位地图</span>
+                              <span>地图</span>
                             </button>
                           </td>
                         </tr>
@@ -807,48 +860,70 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
               )}
             </div>
 
-            {/* Bottom Dispatch Action Bar */}
+            {/* Bottom Two-Stage Action Bar */}
             <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#0B111C] border-t border-[#1E2C44]">
               <div className="text-xs min-w-0">
                 {pickedCandidate ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-slate-400">当前选定节点</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono font-semibold text-cyan-300">
                       {pickedCandidate.nodeLabel}
                     </span>
-                    <span className="text-slate-500">({pickedCandidate.hardwareLabel})</span>
-                    <ArrowRight className="w-3.5 h-3.5 text-slate-600" />
+                    <ArrowRight className="w-3 h-3 text-slate-600" />
                     <span className="text-slate-100 font-medium">{activeService.name}</span>
+                    <span className="text-slate-600">·</span>
+                    <span
+                      className={
+                        pickedCandidate.prestageStatus === 'ready'
+                          ? 'text-emerald-400'
+                          : 'text-amber-300'
+                      }
+                    >
+                      {PHASE_LABEL[pickedCandidate.prestageStatus]}
+                    </span>
                   </div>
                 ) : (
-                  <span className="text-slate-500">请选择一个满足硬件要求的可用节点</span>
+                  <span className="text-slate-500">请选择一个满足硬件要求的节点</span>
                 )}
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {pickedCandidate?.hasExistingService && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {pickedCandidate && pickedCandidate.linkMode !== 'ground_relay' && (
                   <button
-                    onClick={() => handleDeployClick('call_existing')}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded bg-emerald-500/20 border border-emerald-400/60 text-xs font-medium text-emerald-100 hover:bg-emerald-500/30 cursor-pointer whitespace-nowrap"
+                    type="button"
+                    disabled={!canPrestagePicked}
+                    onClick={() =>
+                      pickedCandidate &&
+                      activeService &&
+                      onPrestageService({
+                        candidate: pickedCandidate,
+                        service: activeService,
+                        dispatchType: dispatchTab,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded bg-amber-500/15 border border-amber-400/55 text-xs font-medium text-amber-100 hover:bg-amber-500/25 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>直接复用已运行服务</span>
+                    <Radio className="w-3.5 h-3.5" />
+                    <span>提前经信关站部署</span>
                   </button>
                 )}
+
                 <button
-                  onClick={() => handleDeployClick('deploy_new')}
-                  disabled={
-                    !pickedCandidate ||
-                    !pickedCandidate.deployable ||
-                    !pickedCandidate.meetsHardwareReq
+                  type="button"
+                  disabled={!canCallPicked}
+                  onClick={() =>
+                    pickedCandidate &&
+                    activeService &&
+                    onCallReadyService({
+                      candidate: pickedCandidate,
+                      service: activeService,
+                      dispatchType: dispatchTab,
+                    })
                   }
-                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded bg-cyan-500/20 border border-cyan-400/60 text-xs font-medium text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded bg-emerald-500/20 border border-emerald-400/60 text-xs font-medium text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
-                  <Rocket className="w-3.5 h-3.5" />
+                  <PlayCircle className="w-3.5 h-3.5" />
                   <span>
-                    {dispatchTab === 'smart'
-                      ? '按推荐策略部署并启动'
-                      : '确认节点并部署启动服务'}
+                    {canCallPicked ? '直接调用' : '直接调用（需已 ready）'}
                   </span>
                 </button>
               </div>
@@ -857,12 +932,12 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
         )}
       </section>
 
-      {/* COLUMN 3: DEPLOYED SERVICE INSTANCES & CLIENT DATA TRANSFER */}
+      {/* COLUMN 3: PRE-STAGED SERVICE INSTANCES & CLIENT DATA TRANSFER */}
       <section className="flex flex-col bg-[#0B111C] min-h-0">
         <div className="shrink-0 flex items-center justify-between px-3.5 h-10 bg-[#080D16] border-b border-[#1E2C44]">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
             <Rocket className="w-3.5 h-3.5 text-emerald-400" />
-            <span>已启动服务与数据传输</span>
+            <span>服务预置状态与数据调用</span>
           </div>
           <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
             {deployedServices.length} 个实例
@@ -870,19 +945,18 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
-          {/* Deployed Service Instances */}
           {deployedServices.length === 0 ? (
             <div className="rounded border border-dashed border-[#243652] bg-[#080D16] p-4 text-center text-[11px] text-slate-500">
-              尚未部署服务实例。确认资源节点并启动服务后，可在此监控容器拉起状态并向服务发送客户端数据。
+              当前暂无服务实例。
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-2 max-h-[290px] overflow-y-auto pr-0.5">
               {deployedServices.map((svc) => {
                 const selected = activeInstance?.id === svc.id;
+                const waitingGw = svc.phase === 'waiting_gw_window';
                 return (
-                  <button
+                  <div
                     key={svc.id}
-                    type="button"
                     onClick={() => setSelectedInstanceId(svc.id)}
                     className={`w-full text-left rounded border p-2.5 space-y-1.5 transition-colors cursor-pointer ${
                       selected
@@ -894,13 +968,17 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                       <span className="font-mono text-cyan-300 font-semibold">{svc.id}</span>
                       <span
                         className={
-                          svc.phase === 'ready' ? 'text-emerald-400' : 'text-amber-300'
+                          svc.phase === 'ready'
+                            ? 'text-emerald-400'
+                            : waitingGw
+                              ? 'text-amber-300'
+                              : 'text-cyan-300'
                         }
                       >
                         {svc.phase === 'ready' ? (
                           <span className="inline-flex items-center gap-1">
                             <CheckCircle2 className="w-3 h-3" />
-                            已就绪
+                            {svc.isPreExisting ? '预置就绪' : '已就绪'}
                           </span>
                         ) : (
                           PHASE_LABEL[svc.phase]
@@ -911,22 +989,43 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                       {svc.serviceName} → {svc.nodeLabel}
                     </div>
                     <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                      <span>{svc.hardwareLabel}</span>
                       <span>
-                        {svc.nodeKind === 'ground'
+                        {svc.linkMode === 'ground_relay' ? '地面中转直达' : svc.hardwareLabel}
+                      </span>
+                      <span>
+                        {svc.linkMode === 'ground_relay'
                           ? '常驻可达'
                           : `T+${svc.windowStartLabel.slice(0, 5)}–${svc.windowEndLabel.slice(0, 5)}`}
                       </span>
                     </div>
+
                     <div className="w-full h-1.5 bg-[#070B12] rounded overflow-hidden">
                       <div
                         className={`h-full transition-all duration-300 ${
-                          svc.phase === 'ready' ? 'bg-emerald-400' : 'bg-cyan-400'
+                          svc.phase === 'ready'
+                            ? 'bg-emerald-400'
+                            : waitingGw
+                              ? 'bg-amber-400'
+                              : 'bg-cyan-400'
                         }`}
                         style={{ width: `${svc.phaseProgress}%` }}
                       />
                     </div>
-                  </button>
+
+                    {waitingGw && typeof svc.nextGwPassSec === 'number' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onJumpToSimTime(svc.nextGwPassSec! + 15);
+                        }}
+                        className="w-full mt-1 h-7 rounded bg-amber-500/20 border border-amber-400/55 text-[10.5px] text-amber-100 hover:bg-amber-500/30 cursor-pointer"
+                      >
+                        快进至下次信关站可见窗下发 ({svc.nextGwPassName ?? '信关站'} · T+
+                        {formatSimClock(svc.nextGwPassSec).slice(0, 5)})
+                      </button>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -935,37 +1034,60 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
           {/* Client Data Transmission Panel */}
           {activeInstance && (
             <div className="rounded bg-[#0F1726] border border-[#1E2C44] p-3 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-100">客户端数据接入</span>
-                <span className="font-mono text-[10px] text-slate-400 truncate max-w-[140px]">
-                  {activeInstance.endpointLabel}
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-100">业务调用与数据上行</span>
+                <span className="font-mono text-[10px] text-slate-400 truncate max-w-[160px]">
+                  {LINK_PROFILES[activeInstance.linkProfile].shortLabel}
                 </span>
               </div>
 
-              {!isInstanceInWindow && activeInstance.nodeKind !== 'ground' && (
-                <div className="rounded bg-amber-500/10 border border-amber-500/35 p-2 space-y-1.5 text-[11px] text-amber-200">
-                  <div className="flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span>当前仿真时钟不在该星过境窗口内</span>
+              <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[10px] tabular-nums">
+                <div className="bg-[#070B12] border border-[#17243A] rounded py-1">
+                  <div className="text-slate-500 font-sans">上/下行</div>
+                  <div className="text-cyan-300">
+                    {activeInstance.uplinkMbps}/{activeInstance.downlinkMbps}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onJumpToSimTime(activeInstance.windowStartSec + 30)}
-                    className="w-full h-7 rounded bg-amber-500/20 border border-amber-400/55 text-[11px] text-amber-100 hover:bg-amber-500/30 cursor-pointer"
-                  >
-                    快进仿真时钟至过境窗口 (T+{activeInstance.windowStartLabel.slice(0, 5)})
-                  </button>
                 </div>
-              )}
+                <div className="bg-[#070B12] border border-[#17243A] rounded py-1">
+                  <div className="text-slate-500 font-sans">RTT</div>
+                  <div className="text-amber-300">{activeInstance.rttMs}ms</div>
+                </div>
+                <div className="bg-[#070B12] border border-[#17243A] rounded py-1">
+                  <div className="text-slate-500 font-sans">丢包</div>
+                  <div className="text-slate-200">{activeInstance.packetLossPct}%</div>
+                </div>
+              </div>
+
+              {activeInstance.phase === 'ready' &&
+                !isInstanceInWindow &&
+                activeInstance.linkMode !== 'ground_relay' && (
+                  <div className="rounded bg-amber-500/10 border border-amber-500/35 p-2 space-y-1.5 text-[11px] text-amber-200">
+                    <div className="flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>当前仿真时钟不在业务过境窗口内</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onJumpToSimTime(activeInstance.windowStartSec + 30)}
+                      className="w-full h-7 rounded bg-amber-500/20 border border-amber-400/55 text-[11px] text-amber-100 hover:bg-amber-500/30 cursor-pointer"
+                    >
+                      快进至业务过境窗口 (T+{activeInstance.windowStartLabel.slice(0, 5)})
+                    </button>
+                  </div>
+                )}
 
               <button
                 type="button"
                 disabled={activeInstance.phase !== 'ready'}
                 onClick={() => onSendClientData(activeInstance)}
-                className="w-full inline-flex items-center justify-center gap-1.5 h-8 rounded bg-emerald-500/20 border border-emerald-400/60 text-xs font-medium text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                className="w-full inline-flex items-center justify-center gap-1.5 h-8 rounded bg-emerald-500/20 border border-emerald-400/60 text-xs font-medium text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>向 {activeInstance.serviceName} 发送客户端数据</span>
+                <span>
+                  {activeInstance.phase === 'ready'
+                    ? `向 ${activeInstance.serviceName} 发送客户端数据`
+                    : '实例未就绪（需先预置至 ready）'}
+                </span>
               </button>
             </div>
           )}
@@ -974,7 +1096,7 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
           {transfers.length > 0 && (
             <div className="space-y-1.5">
               <div className="text-[11px] font-semibold text-slate-300">
-                数据处理与回传记录（{transfers.length}）
+                数据处理与传输记录（{transfers.length}）
               </div>
               <div className="space-y-1.5">
                 {transfers.map((tr) => (
@@ -1004,7 +1126,10 @@ export const ResourceSchedulerView: React.FC<ResourceSchedulerViewProps> = ({
                       {tr.clientId} → {tr.nodeLabel}（{tr.serviceName}）
                     </div>
                     <div className="text-[10px] font-mono text-slate-400 tabular-nums">
-                      上行 {tr.inputSizeMb}MB · {tr.uplinkRateMbps}Mbps · 回传 {tr.outputSizeKb}KB · {tr.totalMs}ms
+                      {tr.inputSizeMb}MB · ↑{tr.uplinkRateMbps}/↓{tr.downlinkRateMbps}Mbps · RTT {tr.rttMs}ms · 丢包 {tr.packetLossPct}%
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 tabular-nums">
+                      上传 {tr.uploadTimeMs}ms · 推理 {tr.inferenceMs}ms · 总计 {tr.totalMs}ms
                     </div>
                     <div className="w-full h-1 bg-[#0F1726] rounded overflow-hidden">
                       <div
