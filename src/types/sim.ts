@@ -130,33 +130,6 @@ export interface StationSatSummary {
   peakElevIn95: number;
 }
 
-export interface AerialCaptureCard {
-  id: string;
-  title: string;
-  location: string;
-  capturedAtLabel: string;
-  resolution: string;
-  flightInfo: string;
-  sceneType: 'capsize' | 'liferaft' | 'debris';
-  targetSummary: string;
-  sizeMb: number;
-}
-
-export type PcWindowMode = 'collab' | 'offline';
-
-export interface PhoneSurvivalPreset {
-  id: string;
-  title: string;
-  location: string;
-  inputMode: string;
-  rawSummary: string;
-  compressedSummary: string;
-  payloadKb: number;
-  rawSizeLabel: string;
-  promptSnippet: string;
-  rescueAdviceHint: string;
-}
-
 export type SubmitMode = 'auto' | 'manual';
 
 export interface TraceStep {
@@ -194,9 +167,6 @@ export interface TaskRecord {
   transmissionLatencyMs: number;
   reroutedReason?: string;
   kgEvidence: string;
-  aerialCard?: AerialCaptureCard;
-  pcWindowMode?: PcWindowMode;
-  phonePreset?: PhoneSurvivalPreset;
   steps: TraceStep[];
 }
 
@@ -225,3 +195,135 @@ export interface SimSnapshot {
   faultedLinks: string[];
   recentTasks: TaskRecord[];
 }
+
+export type PlatformViewMode = 'sim' | 'services' | 'scheduler';
+
+export type ServiceCategory = 'vision' | 'detection' | 'analysis' | 'relay';
+
+export interface SatelliteServiceDef {
+  id: string;
+  code: string;
+  name: string;
+  category: ServiceCategory;
+  description: string;
+  imageRef: string;
+  supportedNodeKinds: Array<'physical' | 'vm' | 'ground'>;
+  minMemoryGb: number;
+  estimatedLatencyMs: number;
+  defaultPort: number;
+  inputFormat: string;
+  outputFormat: string;
+  typicalSizeMb: number;
+  enabled: boolean;
+}
+
+export type SmartPolicyId = 'latency' | 'onboard_first' | 'reuse_service' | 'balanced';
+
+export interface SchedulerRequest {
+  id: string;
+  clientId: string;
+  clientType: 'uav' | 'pc' | 'mobile' | 'custom';
+  lat: number;
+  lon: number;
+  serviceId: string;
+  serviceName: string;
+  startSec: number;
+  endSec: number;
+  startLabel: string;
+  endLabel: string;
+  frameSizeMb: number;
+  requestedAtSimSec: number;
+  requestedAtLabel: string;
+}
+
+export interface ResourceCandidate {
+  nodeId: string;
+  nodeLabel: string;
+  nodeKind: 'physical' | 'vm' | 'software' | 'ground';
+  hardwareLabel: string;
+  internalIp: string;
+  memoryGb: number;
+  deployable: boolean;
+  meetsHardwareReq: boolean;
+  inWindowNow: boolean;
+  windowStartSec: number;
+  windowEndSec: number;
+  windowStartLabel: string;
+  windowEndLabel: string;
+  overlapStartSec: number;
+  overlapEndSec: number;
+  overlapStartLabel: string;
+  overlapEndLabel: string;
+  durationSec: number;
+  overlapRatioPct: number;
+  waitMinutes: number;
+  peakElevationDeg: number;
+  minDistanceKm: number;
+  peakRateMbps: number;
+  minLatencyMs: number;
+  computeUtil: number;
+  hasExistingService: boolean;
+  existingServiceName: string;
+  linkFaulted: boolean;
+  scores: {
+    passTimeliness: number;
+    linkQuality: number;
+    hardwareFit: number;
+    reuseBonus: number;
+    loadBalance: number;
+    total: number;
+  };
+}
+
+export type ServiceDeployPhase =
+  | 'pulling_image'
+  | 'starting_container'
+  | 'health_checking'
+  | 'ready';
+
+export interface DeployedServiceRecord {
+  id: string;
+  requestId: string;
+  nodeId: string;
+  nodeLabel: string;
+  nodeKind: 'physical' | 'vm' | 'ground';
+  hardwareLabel: string;
+  serviceId: string;
+  serviceName: string;
+  imageRef: string;
+  mode: 'deploy_new' | 'call_existing';
+  dispatchType: 'manual' | 'smart';
+  phase: ServiceDeployPhase;
+  phaseProgress: number; // 0..100
+  deployedAtSimSec: number;
+  deployedAtLabel: string;
+  windowStartSec: number;
+  windowEndSec: number;
+  windowStartLabel: string;
+  windowEndLabel: string;
+  peakRateMbps: number;
+  minLatencyMs: number;
+  endpointLabel: string;
+}
+
+export interface ClientTransferRecord {
+  id: string;
+  serviceInstanceId: string;
+  serviceName: string;
+  nodeId: string;
+  nodeLabel: string;
+  clientId: string;
+  frameLabel: string;
+  inputSizeMb: number;
+  outputSizeKb: number;
+  uplinkRateMbps: number;
+  inferenceMs: number;
+  totalMs: number;
+  sentAtLabel: string;
+  resultSummary: string;
+  targetCoord: string;
+  status: 'transferring' | 'processing' | 'done';
+  progress: number; // 0..100
+}
+
+

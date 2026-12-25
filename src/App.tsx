@@ -1,23 +1,24 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  AerialCaptureCard,
+  ClientTransferRecord,
+  DeployedServiceRecord,
   GroundNode,
   GroundNodeId,
-  PcWindowMode,
-  PhoneSurvivalPreset,
+  PlatformViewMode,
+  ResourceCandidate,
   SatelliteBase,
+  SatelliteServiceDef,
+  SchedulerRequest,
   SelfCheckItem,
   SimSnapshot,
   StationFilterMode,
-  SubmitMode,
   TaskRecord,
   TerminalId,
   VisibilityFilter,
 } from './types/sim';
 import {
-  AERIAL_PRESETS,
+  DEFAULT_SATELLITE_SERVICES,
   ORBIT_PERIOD_SEC,
-  PHONE_SURVIVAL_PRESETS,
   TOTAL_SATELLITES,
   VM_SERVICES_POOL,
   createInitialGroundNodes,
@@ -29,13 +30,14 @@ import {
   formatSimClock,
   pairKey,
   propagateSatellites,
-  resetTraceCounter,
   scanStationSatellites,
 } from './engine/constellation';
 import { TopControlBar } from './components/TopControlBar';
 import { ConstellationMap } from './components/ConstellationMap';
 import { RightPanel, RightTabId } from './components/RightPanel';
 import { BottomPanel, BottomTabId } from './components/BottomPanel';
+import { ResourceSchedulerView } from './components/ResourceSchedulerView';
+import { SatelliteServicesView } from './components/SatelliteServicesView';
 
 function downloadJson(data: unknown, filename: string) {
   const blob = new Blob([JSON.stringify(data, null, 2)], {
@@ -52,6 +54,7 @@ function downloadJson(data: unknown, filename: string) {
 }
 
 export default function App() {
+  const [activePlatform, setActivePlatform] = useState<PlatformViewMode>('sim');
   const [ascendServers, setAscendServers] = useState<1 | 2>(1);
   const [physicalBoards, setPhysicalBoards] = useState<2 | 4>(2);
   const [vmCount, setVmCount] = useState<number>(16);
@@ -88,58 +91,19 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTabId>('launch');
   const [bottomTab, setBottomTab] = useState<BottomTabId>('trace');
 
-  const [tasks, setTasks] = useState<TaskRecord[]>(() => {
-    resetTraceCounter();
-    const g0 = bootData.g0;
-    const s0 = bootData.s0;
-    const faults = new Set<string>();
-    const t1 = createScheduledTask({
-      terminalId: 'term-uav',
-      title: '公海遇难船只搜寻（远海倾覆渔船线索）',
-      submitMode: 'auto',
-      manualTargetId: 'dc-bj',
-      localFirst: false,
-      aerialCard: {
-        ...AERIAL_PRESETS[0],
-        id: 'IMG-SAR-01',
-        capturedAtLabel: formatSimClock(410),
-      },
-      sats: s0,
-      groundNodes: g0,
-      simSec: 410,
-      faultedPairKeys: faults,
-    });
-    const t2 = createScheduledTask({
-      terminalId: 'term-pc',
-      title: '远洋指挥船卫星切片复核与漂移推演',
-      submitMode: 'auto',
-      manualTargetId: 'term-pc',
-      localFirst: true,
-      pcWindowMode: 'offline',
-      sats: s0,
-      groundNodes: g0,
-      simSec: 415,
-      faultedPairKeys: faults,
-    });
-    t2.progress = 1;
-    t2.status = 'completed';
-    t2.steps = t2.steps.map((st) => ({ ...st, status: 'success' as const }));
-    const t3 = createScheduledTask({
-      terminalId: 'term-phone',
-      title: '野外无信号生存求助（荒漠迷路与饮水）',
-      submitMode: 'auto',
-      manualTargetId: 'dc-bj',
-      localFirst: true,
-      phonePreset: PHONE_SURVIVAL_PRESETS[0],
-      sats: s0,
-      groundNodes: g0,
-      simSec: 418,
-      faultedPairKeys: faults,
-    });
-    t3.progress = 0.35;
-    return [t1, t2, t3];
-  });
+  // Satellite Service Catalog state
+  const [services, setServices] = useState<SatelliteServiceDef[]>(DEFAULT_SATELLITE_SERVICES);
+  const [preselectedServiceId, setPreselectedServiceId] = useState<string | null>(null);
 
+  // Upper-layer Resource Scheduler state (starts clean with zero preset scenarios)
+  const [activeRequest, setActiveRequest] = useState<SchedulerRequest | null>(null);
+  const [deployedServices, setDeployedServices] = useState<DeployedServiceRecord[]>([]);
+  const [transfers, setTransfers] = useState<ClientTransferRecord[]>([]);
+  const svcSeqRef = useRef(1);
+  const frameSeqRef = useRef(1);
+
+  // Live task execution traces (starts empty — populated by real scheduler actions)
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -409,31 +373,27 @@ export default function App() {
     });
   }, []);
 
-  // Submit Task
-  const handleSubmitTask = useCallback(
-    (params: {
-      terminalId: TerminalId;
-      title: string;
-      submitMode: SubmitMode;
-      manualTargetId: string;
-      localFirst: boolean;
-      aerialCard?: AerialCaptureCard;
-      pcWindowMode?: PcWindowMode;
-      phonePreset?: PhoneSurvivalPreset;
-    }) => {
-      const task = createScheduledTask({
-        ...params,
-        sats: satsRef.current,
-        groundNodes: groundRef.current,
-        simSec: simTimeRef.current,
-        faultedPairKeys,
-      });
-      setTasks((prev) => [task, ...prev].slice(0, 30));
-      setSelectedTraceId(task.traceId);
-      setBottomTab('trace');
-    },
-    [faultedPairKeys]
-  );
+  // Service catalog handlers
+  const handleAddService = useCallback((service: SatelliteServiceDef) => {
+    setServices((prev) => [service, ...prev]);
+  }, []);
+
+  const handleToggleServiceEnabled = useCallback((serviceId: string) => {
+    setServices((prev) =>
+      prev.map((s) => (s.id === serviceId ? { ...s, enabled: !s.enabled } : s))
+    );
+  }, []);
+
+  const handleRequestServiceFromCatalog = useCallback((serviceId: string) => {
+    setPreselectedServiceId(serviceId);
+    setActivePlatform('scheduler');
+  }, []);
+
+  const handleDispatchRequestFromSim = useCallback((req: SchedulerRequest) => {
+    setActiveRequest(req);
+    setPreselectedServiceId(req.serviceId);
+    setActivePlatform('scheduler');
+  }, []);
 
   // Derived counts & self-check items
   const physicalSats = useMemo(() => sats.filter((s) => s.tier === 'physical'), [sats]);
@@ -569,9 +529,222 @@ export default function App() {
     downloadJson(snapshot, `constellation-180-snapshot-${Date.now()}.json`);
   }, [ascendServers, physicalBoards, vmSats.length, softwareCount, faultedPairKeys, tasks]);
 
+  // Progress service deployment lifecycle & client data transfers smoothly
+  const hasActiveDeployOrTransfer = useMemo(
+    () =>
+      deployedServices.some((s) => s.phase !== 'ready') ||
+      transfers.some((t) => t.status !== 'done'),
+    [deployedServices, transfers]
+  );
+
+  useEffect(() => {
+    if (!hasActiveDeployOrTransfer) return;
+    const id = window.setInterval(() => {
+      setDeployedServices((prev) =>
+        prev.map((s) => {
+          if (s.phase === 'ready') return s;
+          const nextProg = Math.min(100, s.phaseProgress + 16);
+          const nextPhase: DeployedServiceRecord['phase'] =
+            nextProg >= 100
+              ? 'ready'
+              : nextProg >= 72
+                ? 'health_checking'
+                : nextProg >= 36
+                  ? 'starting_container'
+                  : 'pulling_image';
+          return { ...s, phaseProgress: nextProg, phase: nextPhase };
+        })
+      );
+      setTransfers((prev) =>
+        prev.map((tr) => {
+          if (tr.status === 'done') return tr;
+          const nextProg = Math.min(100, tr.progress + 20);
+          const nextStatus: ClientTransferRecord['status'] =
+            nextProg >= 100 ? 'done' : nextProg >= 58 ? 'processing' : 'transferring';
+          return { ...tr, progress: nextProg, status: nextStatus };
+        })
+      );
+    }, 320);
+    return () => window.clearInterval(id);
+  }, [hasActiveDeployOrTransfer]);
+
+  const deployedNodeServices = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const svc of deployedServices) {
+      if (svc.phase === 'ready') {
+        const set = map.get(svc.nodeId) ?? new Set<string>();
+        set.add(svc.serviceId);
+        map.set(svc.nodeId, set);
+      }
+    }
+    return map;
+  }, [deployedServices]);
+
+  const handleDeployService = useCallback(
+    (params: {
+      candidate: ResourceCandidate;
+      service: SatelliteServiceDef;
+      mode: 'deploy_new' | 'call_existing';
+      dispatchType: 'manual' | 'smart';
+    }) => {
+      const { candidate, service, mode, dispatchType } = params;
+      if (!activeRequest) return;
+      const isInstant = mode === 'call_existing';
+      const newSvc: DeployedServiceRecord = {
+        id: `SVC-${String(svcSeqRef.current++).padStart(3, '0')}`,
+        requestId: activeRequest.id,
+        nodeId: candidate.nodeId,
+        nodeLabel: candidate.nodeLabel,
+        nodeKind: candidate.nodeKind === 'software' ? 'vm' : candidate.nodeKind,
+        hardwareLabel: candidate.hardwareLabel,
+        serviceId: service.id,
+        serviceName: service.name,
+        imageRef: service.imageRef,
+        mode,
+        dispatchType,
+        phase: isInstant ? 'ready' : 'pulling_image',
+        phaseProgress: isInstant ? 100 : 12,
+        deployedAtSimSec: simTimeRef.current,
+        deployedAtLabel: formatSimClock(simTimeRef.current),
+        windowStartSec: candidate.overlapStartSec,
+        windowEndSec: candidate.overlapEndSec,
+        windowStartLabel: candidate.overlapStartLabel,
+        windowEndLabel: candidate.overlapEndLabel,
+        peakRateMbps: candidate.peakRateMbps,
+        minLatencyMs: candidate.minLatencyMs,
+        endpointLabel:
+          candidate.nodeKind === 'ground'
+            ? `grpc://10.180.0.10:${service.defaultPort}/${service.code.toLowerCase()}`
+            : `grpc://${candidate.internalIp}:${service.defaultPort}/${service.code.toLowerCase()}`,
+      };
+      setDeployedServices((prev) => [newSvc, ...prev]);
+
+      // Sync newly deployed service label onto the underlying simulation satellite node
+      if (candidate.nodeKind === 'physical' || candidate.nodeKind === 'vm') {
+        setSats((prev) =>
+          prev.map((sat) => {
+            if (sat.id !== candidate.nodeId) return sat;
+            if (sat.tier === 'physical' && sat.physicalBinding) {
+              return {
+                ...sat,
+                physicalBinding: { ...sat.physicalBinding, deployedService: service.name },
+              };
+            }
+            if (sat.tier === 'vm' && sat.vmBinding) {
+              return {
+                ...sat,
+                vmBinding: { ...sat.vmBinding, deployedService: service.name },
+              };
+            }
+            return sat;
+          })
+        );
+      }
+    },
+    [activeRequest]
+  );
+
+  const handleSendClientData = useCallback(
+    (serviceInstance: DeployedServiceRecord) => {
+      const seq = frameSeqRef.current++;
+      const svcDef = services.find((s) => s.id === serviceInstance.serviceId);
+      const frameSizeMb = activeRequest?.frameSizeMb ?? svcDef?.typicalSizeMb ?? 5.0;
+      const clientLabel = activeRequest?.clientId ?? 'CLIENT-01';
+      const coordLabel = activeRequest
+        ? `${activeRequest.lat.toFixed(2)}°N, ${activeRequest.lon.toFixed(2)}°E`
+        : '-';
+      const baseInfMs =
+        svcDef?.estimatedLatencyMs ??
+        (serviceInstance.nodeKind === 'ground'
+          ? 62
+          : serviceInstance.nodeKind === 'physical'
+            ? 96
+            : 148);
+      const infMs =
+        serviceInstance.nodeKind === 'ground'
+          ? Math.max(25, Math.round(baseInfMs * 0.72))
+          : serviceInstance.nodeKind === 'vm'
+            ? Math.round(baseInfMs * 1.25)
+            : baseInfMs;
+      const transMs = Math.round(
+        serviceInstance.minLatencyMs * 2 +
+          ((frameSizeMb * 8) / Math.max(10, serviceInstance.peakRateMbps)) * 16 +
+          10
+      );
+      const outputSizeKb = Math.max(4, Math.round(frameSizeMb * 6));
+      const tr: ClientTransferRecord = {
+        id: `FRM-${Date.now()}-${seq}`,
+        serviceInstanceId: serviceInstance.id,
+        serviceName: serviceInstance.serviceName,
+        nodeId: serviceInstance.nodeId,
+        nodeLabel: serviceInstance.nodeLabel,
+        clientId: clientLabel,
+        frameLabel: `FRAME-${String(seq).padStart(3, '0')}`,
+        inputSizeMb: frameSizeMb,
+        outputSizeKb,
+        uplinkRateMbps: serviceInstance.peakRateMbps,
+        inferenceMs: infMs,
+        totalMs: infMs + transMs,
+        sentAtLabel: formatSimClock(simTimeRef.current),
+        resultSummary: `服务「${serviceInstance.serviceName}」已完成处理并返回结果（输出约 ${outputSizeKb} KB）。`,
+        targetCoord: coordLabel,
+        status: 'transferring',
+        progress: 14,
+      };
+      setTransfers((prev) => [tr, ...prev].slice(0, 30));
+
+      // Also record into the Simulation Platform's live task route & bottom Trace
+      const terminalId: TerminalId =
+        activeRequest?.clientType === 'pc'
+          ? 'term-pc'
+          : activeRequest?.clientType === 'mobile'
+            ? 'term-phone'
+            : 'term-uav';
+      const task = createScheduledTask({
+        terminalId,
+        clientLabel,
+        title: `${serviceInstance.serviceName} → ${serviceInstance.nodeLabel}`,
+        serviceName: serviceInstance.serviceName,
+        submitMode: serviceInstance.dispatchType === 'smart' ? 'auto' : 'manual',
+        manualTargetId: serviceInstance.nodeId,
+        frameSizeMb,
+        deployMode: serviceInstance.mode,
+        sats: satsRef.current,
+        groundNodes: groundRef.current,
+        simSec: simTimeRef.current,
+        faultedPairKeys,
+      });
+      setTasks((prev) => [task, ...prev].slice(0, 30));
+      setSelectedTraceId(task.traceId);
+    },
+    [activeRequest, services, faultedPairKeys]
+  );
+
+  const handleLocateInSim = useCallback(
+    (nodeId: string, jumpToSec?: number) => {
+      if (typeof jumpToSec === 'number') {
+        handleJumpToSimTime(jumpToSec, nodeId);
+      } else {
+        setSelectedNodeId(nodeId);
+      }
+      setRightTab('detail');
+      setActivePlatform('sim');
+    },
+    [handleJumpToSimTime]
+  );
+
+  const readyServiceCount = useMemo(
+    () => deployedServices.filter((s) => s.phase === 'ready').length,
+    [deployedServices]
+  );
+
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#070B12] text-slate-100 lg:overflow-hidden">
       <TopControlBar
+        activePlatform={activePlatform}
+        onChangePlatform={setActivePlatform}
+        serviceCount={services.filter((s) => s.enabled).length}
+        readyServiceCount={readyServiceCount}
         simTimeSec={simTimeSec}
         onScrubTime={handleScrubTime}
         isPlaying={isPlaying}
@@ -590,65 +763,98 @@ export default function App() {
         onExportSnapshot={handleExportSnapshot}
       />
 
-      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_370px]">
-        <div className="min-h-[360px] lg:min-h-0 h-full overflow-hidden">
-          <ConstellationMap
-            sats={sats}
-            groundNodes={groundNodes}
-            tasks={tasks}
-            visibility={visibility}
-            selectedNodeId={selectedNodeId}
-            pairTargetId={pairTargetId}
-            faultedPairKeys={faultedPairKeys}
-            onSelectNode={handleSelectMapNode}
-            stationFilterActive={rightTab === 'pair' && stationFilterHighlight}
-            filterStationId={filterStationId}
-            highlightedSatIds={highlightedSatIds}
-          />
-        </div>
-
-        <div className="min-h-[420px] lg:min-h-0 h-full overflow-hidden">
-          <RightPanel
-            activeTab={rightTab}
-            onChangeTab={setRightTab}
-            sats={sats}
-            groundNodes={groundNodes}
-            simTimeSec={simTimeSec}
-            selectedNodeId={selectedNodeId}
-            pairTargetId={pairTargetId}
-            onSelectNode={(id) => setSelectedNodeId(id)}
-            onSelectPairTarget={(id) => setPairTargetId(id)}
-            faultedPairKeys={faultedPairKeys}
-            onTogglePairFault={handleTogglePairFault}
-            onSubmitTask={handleSubmitTask}
-            onBindSoftwareToVm={handleBindSoftwareToVm}
-            onUnbindVmSat={handleUnbindVmSat}
-            filterStationId={filterStationId}
-            onChangeFilterStationId={setFilterStationId}
-            stationFilterMode={stationFilterMode}
-            onChangeStationFilterMode={setStationFilterMode}
-            stationFilterComputeOnly={stationFilterComputeOnly}
-            onChangeStationFilterComputeOnly={setStationFilterComputeOnly}
-            stationFilterHighlight={stationFilterHighlight}
-            onToggleStationFilterHighlight={() => setStationFilterHighlight((v) => !v)}
-            stationSummaries={stationSummaries}
-            onJumpToSimTime={handleJumpToSimTime}
-          />
-        </div>
-      </main>
-
-      <div className="shrink-0 h-[290px] lg:h-[248px] overflow-hidden">
-        <BottomPanel
-          activeTab={bottomTab}
-          onChangeTab={setBottomTab}
-          tasks={tasks}
-          selectedTraceId={selectedTraceId}
-          onSelectTrace={setSelectedTraceId}
+      {activePlatform === 'services' ? (
+        <SatelliteServicesView
+          services={services}
+          deployedServices={deployedServices}
+          onAddService={handleAddService}
+          onToggleServiceEnabled={handleToggleServiceEnabled}
+          onRequestService={handleRequestServiceFromCatalog}
+        />
+      ) : activePlatform === 'scheduler' ? (
+        <ResourceSchedulerView
+          services={services}
           sats={sats}
           groundNodes={groundNodes}
-          selfChecks={selfChecks}
+          simTimeSec={simTimeSec}
+          faultedPairKeys={faultedPairKeys}
+          deployedNodeServices={deployedNodeServices}
+          deployedServices={deployedServices}
+          transfers={transfers}
+          activeRequest={activeRequest}
+          preselectedServiceId={preselectedServiceId}
+          onSubmitRequestQuery={setActiveRequest}
+          onDeployService={handleDeployService}
+          onSendClientData={handleSendClientData}
+          onLocateInSim={handleLocateInSim}
+          onJumpToSimTime={(sec) => handleJumpToSimTime(sec)}
+          onOpenServicesCatalog={() => setActivePlatform('services')}
         />
-      </div>
+      ) : (
+        <>
+          <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_370px]">
+            <div className="min-h-[360px] lg:min-h-0 h-full overflow-hidden">
+              <ConstellationMap
+                sats={sats}
+                groundNodes={groundNodes}
+                tasks={tasks}
+                visibility={visibility}
+                selectedNodeId={selectedNodeId}
+                pairTargetId={pairTargetId}
+                faultedPairKeys={faultedPairKeys}
+                onSelectNode={handleSelectMapNode}
+                stationFilterActive={rightTab === 'pair' && stationFilterHighlight}
+                filterStationId={filterStationId}
+                highlightedSatIds={highlightedSatIds}
+              />
+            </div>
+
+            <div className="min-h-[420px] lg:min-h-0 h-full overflow-hidden">
+              <RightPanel
+                activeTab={rightTab}
+                onChangeTab={setRightTab}
+                sats={sats}
+                groundNodes={groundNodes}
+                simTimeSec={simTimeSec}
+                selectedNodeId={selectedNodeId}
+                pairTargetId={pairTargetId}
+                onSelectNode={(id) => setSelectedNodeId(id)}
+                onSelectPairTarget={(id) => setPairTargetId(id)}
+                faultedPairKeys={faultedPairKeys}
+                onTogglePairFault={handleTogglePairFault}
+                services={services}
+                onDispatchRequestFromSim={handleDispatchRequestFromSim}
+                onOpenServicesCatalog={() => setActivePlatform('services')}
+                onBindSoftwareToVm={handleBindSoftwareToVm}
+                onUnbindVmSat={handleUnbindVmSat}
+                filterStationId={filterStationId}
+                onChangeFilterStationId={setFilterStationId}
+                stationFilterMode={stationFilterMode}
+                onChangeStationFilterMode={setStationFilterMode}
+                stationFilterComputeOnly={stationFilterComputeOnly}
+                onChangeStationFilterComputeOnly={setStationFilterComputeOnly}
+                stationFilterHighlight={stationFilterHighlight}
+                onToggleStationFilterHighlight={() => setStationFilterHighlight((v) => !v)}
+                stationSummaries={stationSummaries}
+                onJumpToSimTime={handleJumpToSimTime}
+              />
+            </div>
+          </main>
+
+          <div className="shrink-0 h-[290px] lg:h-[248px] overflow-hidden">
+            <BottomPanel
+              activeTab={bottomTab}
+              onChangeTab={setBottomTab}
+              tasks={tasks}
+              selectedTraceId={selectedTraceId}
+              onSelectTrace={setSelectedTraceId}
+              sats={sats}
+              groundNodes={groundNodes}
+              selfChecks={selfChecks}
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 }

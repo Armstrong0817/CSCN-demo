@@ -195,8 +195,8 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
 
             <div className="overflow-y-auto p-3 space-y-2.5">
               {!activeTask ? (
-                <div className="text-xs text-slate-500 flex items-center justify-center h-full">
-                  请发起任务以查看 6 步 Trace 追踪
+                <div className="text-xs text-slate-500 flex items-center justify-center h-full px-4 text-center">
+                  暂无任务执行记录。请在「资源调度平台」提交服务申请、选定节点并启动服务后查看全链路 Trace。
                 </div>
               ) : (
                 <>

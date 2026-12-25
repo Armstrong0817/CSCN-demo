@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   Send,
-  Camera,
   Link2,
   Server,
   Cpu,
@@ -9,6 +8,7 @@ import {
   Unplug,
   Plus,
   Trash2,
+  Boxes,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -20,18 +20,16 @@ import {
   CartesianGrid,
 } from 'recharts';
 import {
-  AerialCaptureCard,
   GroundNode,
   GroundNodeId,
-  PcWindowMode,
-  PhoneSurvivalPreset,
   SatelliteBase,
+  SatelliteServiceDef,
+  SchedulerRequest,
   StationFilterMode,
   StationSatSummary,
-  SubmitMode,
   TerminalId,
 } from '../types/sim';
-import { AERIAL_PRESETS, PHONE_SURVIVAL_PRESETS, TERMINAL_META } from '../data/geoAndConfig';
+import { TERMINAL_META } from '../data/geoAndConfig';
 import {
   analyzePairWindows,
   findNextPassTimeForStation,
@@ -53,16 +51,9 @@ interface RightPanelProps {
   onSelectPairTarget: (id: string) => void;
   faultedPairKeys: Set<string>;
   onTogglePairFault: (nodeA: string, nodeB: string) => void;
-  onSubmitTask: (params: {
-    terminalId: TerminalId;
-    title: string;
-    submitMode: SubmitMode;
-    manualTargetId: string;
-    localFirst: boolean;
-    aerialCard?: AerialCaptureCard;
-    pcWindowMode?: PcWindowMode;
-    phonePreset?: PhoneSurvivalPreset;
-  }) => void;
+  services: SatelliteServiceDef[];
+  onDispatchRequestFromSim: (req: SchedulerRequest) => void;
+  onOpenServicesCatalog: () => void;
   onBindSoftwareToVm: (satId: string) => void;
   onUnbindVmSat: (satId: string) => void;
   // Station filter synced with map highlight
@@ -78,56 +69,6 @@ interface RightPanelProps {
   onJumpToSimTime: (targetSimSec: number, focusSatId?: string) => void;
 }
 
-const AerialThumbnail: React.FC<{ sceneType: AerialCaptureCard['sceneType'] }> = ({ sceneType }) => {
-  return (
-    <svg viewBox="0 0 120 72" className="w-24 h-14 rounded border border-[#243959] shrink-0 bg-[#081A2B]">
-      <rect width="120" height="72" fill="#071B2E" />
-      {/* Subtle ocean swell contours */}
-      <path d="M0 24 Q30 19 60 24 T120 22" fill="none" stroke="#123A5C" strokeWidth="1" />
-      <path d="M0 40 Q35 34 70 40 T120 38" fill="none" stroke="#134066" strokeWidth="1.2" />
-      <path d="M0 56 Q28 50 56 56 T120 53" fill="none" stroke="#0F3352" strokeWidth="1" />
-      {sceneType === 'capsize' && (
-        <>
-          <path d="M44 43 L62 31 L77 37 L69 47 Z" fill="#CBD5E1" opacity="0.85" />
-          <path d="M48 42 L68 38 L73 43 Z" fill="#F97316" opacity="0.9" />
-          <ellipse cx="60" cy="40" rx="22" ry="11" fill="none" stroke="#38BDF8" strokeWidth="0.6" strokeDasharray="3 2" opacity="0.6" />
-          <rect x="40" y="27" width="42" height="24" fill="none" stroke="#F59E0B" strokeWidth="1.1" />
-          <text x="41" y="24" fill="#FCD34D" fontSize="5.5" fontFamily="monospace">
-            VESSEL? 0.91
-          </text>
-        </>
-      )}
-      {sceneType === 'liferaft' && (
-        <>
-          <circle cx="51" cy="36" r="4.5" fill="#F97316" stroke="#FED7AA" strokeWidth="0.8" />
-          <circle cx="67" cy="42" r="3.8" fill="#F97316" stroke="#FED7AA" strokeWidth="0.8" />
-          <circle cx="59" cy="47" r="2.2" fill="#FB923C" />
-          <rect x="42" y="28" width="34" height="26" fill="none" stroke="#F59E0B" strokeWidth="1.1" strokeDasharray="2 2" />
-          <text x="42" y="25" fill="#FCD34D" fontSize="5.5" fontFamily="monospace">
-            RAFT×2 0.88
-          </text>
-        </>
-      )}
-      {sceneType === 'debris' && (
-        <>
-          <path d="M18 46 Q46 31 86 35 Q102 38 106 44 Q78 52 44 50 Z" fill="#1E293B" opacity="0.72" />
-          <rect x="50" y="34" width="8" height="3" transform="rotate(-18 50 34)" fill="#F59E0B" />
-          <rect x="68" y="40" width="6" height="2.6" transform="rotate(14 68 40)" fill="#E2E8F0" />
-          <rect x="44" y="28" width="38" height="22" fill="none" stroke="#F59E0B" strokeWidth="1.1" />
-          <text x="44" y="25" fill="#FCD34D" fontSize="5.5" fontFamily="monospace">
-            DEBRIS 0.84
-          </text>
-        </>
-      )}
-      <line x1="4" y1="6" x2="14" y2="6" stroke="#22D3EE" strokeWidth="0.9" />
-      <line x1="4" y1="6" x2="4" y2="14" stroke="#22D3EE" strokeWidth="0.9" />
-      <text x="6" y="66" fill="#7DD3FC" fontSize="5.8" fontFamily="monospace">
-        SAR-EO/IR
-      </text>
-    </svg>
-  );
-};
-
 export const RightPanel: React.FC<RightPanelProps> = ({
   activeTab,
   onChangeTab,
@@ -140,7 +81,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onSelectPairTarget,
   faultedPairKeys,
   onTogglePairFault,
-  onSubmitTask,
+  services,
+  onDispatchRequestFromSim,
+  onOpenServicesCatalog,
   onBindSoftwareToVm,
   onUnbindVmSat,
   filterStationId,
@@ -154,20 +97,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   stationSummaries,
   onJumpToSimTime,
 }) => {
-  // Tab 1 state
-  const [terminalId, setTerminalId] = useState<TerminalId>('term-uav');
-  const [submitMode, setSubmitMode] = useState<SubmitMode>('auto');
-  const [manualTargetId, setManualTargetId] = useState<string>('dc-bj');
-  const [localFirst, setLocalFirst] = useState(true);
-  const [pcWindowMode, setPcWindowMode] = useState<PcWindowMode>('collab');
-  const [phonePresetIdx, setPhonePresetIdx] = useState(0);
-  const [aerialIdx, setAerialIdx] = useState(0);
-  const [aerialCard, setAerialCard] = useState<AerialCaptureCard>(() => ({
-    ...AERIAL_PRESETS[0],
-    id: `IMG-INIT`,
-    capturedAtLabel: formatSimClock(simTimeSec),
-  }));
-  const activePhonePreset = PHONE_SURVIVAL_PRESETS[phonePresetIdx] ?? PHONE_SURVIVAL_PRESETS[0];
+  // Tab 1 state: generic preset-free service request form
+  const enabledServices = useMemo(() => services.filter((s) => s.enabled), [services]);
+  const [reqClientId, setReqClientId] = useState<string>('UAV-01');
+  const [reqClientType, setReqClientType] = useState<SchedulerRequest['clientType']>('uav');
+  const [reqLat, setReqLat] = useState<string>('30.0');
+  const [reqLon, setReqLon] = useState<string>('120.0');
+  const [reqServiceId, setReqServiceId] = useState<string>(enabledServices[0]?.id ?? '');
+  const [reqStartMin, setReqStartMin] = useState<string>(() => String(Math.floor(simTimeSec / 60)));
+  const [reqEndMin, setReqEndMin] = useState<string>(() => String(Math.floor((simTimeSec + 1200) / 60)));
+  const [reqError, setReqError] = useState<string>('');
+
+  const selectedService =
+    enabledServices.find((s) => s.id === reqServiceId) ?? enabledServices[0] ?? null;
 
   // Tab 3 state
   const softwareSats = useMemo(() => sats.filter((s) => s.tier === 'software'), [sats]);
@@ -225,35 +167,46 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     };
   }, [groundNodes, physicalSats, vmSats, softwareSats]);
 
-  const handleCaptureAerial = () => {
-    const nextIdx = (aerialIdx + 1) % AERIAL_PRESETS.length;
-    setAerialIdx(nextIdx);
-    const preset = AERIAL_PRESETS[nextIdx];
-    setAerialCard({
-      ...preset,
-      id: `IMG-${Math.floor(simTimeSec)}-${nextIdx + 1}`,
-      capturedAtLabel: formatSimClock(simTimeSec),
-    });
-  };
-
-  const handleSubmit = () => {
-    const title =
-      terminalId === 'term-uav'
-        ? aerialCard.title
-        : terminalId === 'term-pc'
-          ? pcWindowMode === 'offline'
-            ? '卫星切片缓存离线复核与漂移推演'
-            : '跨星切片拉取与联合漂移推演'
-          : activePhonePreset.title;
-    onSubmitTask({
-      terminalId,
-      title,
-      submitMode,
-      manualTargetId,
-      localFirst,
-      aerialCard: terminalId === 'term-uav' ? aerialCard : undefined,
-      pcWindowMode: terminalId === 'term-pc' ? pcWindowMode : undefined,
-      phonePreset: terminalId === 'term-phone' ? activePhonePreset : undefined,
+  const handleDispatchFromSim = (e: React.FormEvent) => {
+    e.preventDefault();
+    setReqError('');
+    if (!selectedService) {
+      setReqError('暂无已启用的卫星服务');
+      return;
+    }
+    const lat = Number(reqLat);
+    const lon = Number(reqLon);
+    const startMin = Number(reqStartMin);
+    const endMin = Number(reqEndMin);
+    if (Number.isNaN(lat) || lat < -90 || lat > 90) {
+      setReqError('纬度范围需在 -90° ~ 90°');
+      return;
+    }
+    if (Number.isNaN(lon) || lon < -180 || lon > 180) {
+      setReqError('经度范围需在 -180° ~ 180°');
+      return;
+    }
+    if (Number.isNaN(startMin) || Number.isNaN(endMin) || startMin < 0 || endMin <= startMin) {
+      setReqError('结束分钟需大于开始分钟');
+      return;
+    }
+    const startSec = Math.round(startMin * 60);
+    const endSec = Math.round(endMin * 60);
+    onDispatchRequestFromSim({
+      id: `REQ-${String(Math.floor(simTimeSec % 10000)).padStart(4, '0')}-${Math.floor(Math.random() * 90 + 10)}`,
+      clientId: reqClientId.trim() || 'CLIENT-01',
+      clientType: reqClientType,
+      lat: Number(lat.toFixed(2)),
+      lon: Number(lon.toFixed(2)),
+      serviceId: selectedService.id,
+      serviceName: selectedService.name,
+      startSec,
+      endSec,
+      startLabel: formatSimClock(startSec),
+      endLabel: formatSimClock(endSec),
+      frameSizeMb: selectedService.typicalSizeMb,
+      requestedAtSimSec: simTimeSec,
+      requestedAtLabel: formatSimClock(simTimeSec),
     });
   };
 
@@ -263,7 +216,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       <div className="grid grid-cols-4 border-b border-[#1E2C44] bg-[#080D16] shrink-0">
         {(
           [
-            { id: 'launch', label: '任务发起', icon: Send },
+            { id: 'launch', label: '服务请求', icon: Send },
             { id: 'pair', label: '链路仿真', icon: Link2 },
             { id: 'binding', label: '资源关联', icon: Server },
             { id: 'detail', label: '节点详情', icon: Cpu },
@@ -286,230 +239,141 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
       {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3 min-h-0">
-        {/* TAB 1: TERMINAL TASK LAUNCH */}
+        {/* TAB 1: GENERIC CLIENT SERVICE REQUEST */}
         {activeTab === 'launch' && (
-          <>
-            <div className="border border-[#1E2C44] rounded bg-[#0F1726] p-3 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-100">无地面网络应急救援终端</span>
-                <span className="text-[10px] text-amber-300 font-mono">SAR / OFF-GRID</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    { id: 'term-uav', label: '搜救无人机' },
-                    { id: 'term-pc', label: '搜救指挥船' },
-                    { id: 'term-phone', label: '求救手机' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    onClick={() => setTerminalId(item.id)}
-                    className={`h-8 rounded text-[11px] border transition-colors cursor-pointer whitespace-nowrap ${
-                      terminalId === item.id
-                        ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-100 font-medium'
-                        : 'bg-[#080D16] border-[#1E2C44] text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="text-[11px] text-slate-400">
-                端侧配置：{TERMINAL_META[terminalId].hardwareLabel}
-              </div>
-
-              {/* Drone Maritime SAR Capture Card */}
-              {terminalId === 'term-uav' && (
-                <div className="rounded bg-[#080D16] border border-[#1E2E47] p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-emerald-300">公海遇难船只搜寻抓拍</span>
-                    <button
-                      onClick={handleCaptureAerial}
-                      className="inline-flex items-center gap-1 h-6 px-2 rounded bg-emerald-500/15 border border-emerald-400/40 text-[10.5px] text-emerald-200 hover:bg-emerald-500/25 cursor-pointer whitespace-nowrap"
-                    >
-                      <Camera className="w-3 h-3" />
-                      <span>拍摄新图像</span>
-                    </button>
-                  </div>
-                  <div className="flex gap-2.5">
-                    <AerialThumbnail sceneType={aerialCard.sceneType} />
-                    <div className="min-w-0 text-[10.5px] space-y-0.5">
-                      <div className="text-slate-100 font-medium truncate">{aerialCard.title}</div>
-                      <div className="text-slate-400 truncate">{aerialCard.location}</div>
-                      <div className="text-slate-500 font-mono truncate">
-                        {aerialCard.sizeMb} MB · {aerialCard.flightInfo}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="text-[10.5px] text-slate-300">
-                    识别目标：{aerialCard.targetSummary}
-                  </div>
-                  <div className="text-[10px] text-amber-300/90 leading-snug">
-                    策略：公海无地面网络 → 上传过境星载节点就近推理 → 仅回传告警坐标与 38KB 目标切片。
-                  </div>
-                </div>
-              )}
-
-              {/* Command Ship PC Card */}
-              {terminalId === 'term-pc' && (
-                <div className="rounded bg-[#080D16] border border-[#1E2E47] p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-cyan-300">卫星切片复核与漂移推演</span>
-                    <span className="text-[10px] font-mono text-slate-500">南海海区</span>
-                  </div>
-                  <div className="grid grid-cols-1 gap-1.5">
-                    <button
-                      onClick={() => setPcWindowMode('collab')}
-                      className={`h-7 px-2 rounded text-[10.5px] border text-left transition-colors cursor-pointer ${
-                        pcWindowMode === 'collab'
-                          ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-100 font-medium'
-                          : 'bg-[#0B111C] border-[#1E2C44] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      随过境窗口星地协同（拉取卫星切片与跨星态势）
-                    </button>
-                    <button
-                      onClick={() => setPcWindowMode('offline')}
-                      className={`h-7 px-2 rounded text-[10.5px] border text-left transition-colors cursor-pointer ${
-                        pcWindowMode === 'offline'
-                          ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-100 font-medium'
-                          : 'bg-[#0B111C] border-[#1E2C44] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      断链窗口 · 缓存离线续算（本地 NVIDIA GPU）
-                    </button>
-                  </div>
-                  <p className="text-[10.5px] text-slate-300 leading-relaxed">
-                    {pcWindowMode === 'collab'
-                      ? '当前海上无地面宽带，趁卫星过境窗口拉取星载目标切片与跨星态势，协同地面昇腾/星载节点联合推演漂移航迹。'
-                      : '当前无可见卫星窗口，直接调度船载 NVIDIA RTX 4080 对上一窗口缓存的 12 帧切片做离线复核与未来 6h 漂移路径推演。'}
-                  </p>
-                </div>
-              )}
-
-              {/* Off-grid Phone Survival Rescue Card */}
-              {terminalId === 'term-phone' && (
-                <div className="rounded bg-[#080D16] border border-[#1E2E47] p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-amber-300">野外无信号生存求助</span>
-                    <span className="text-[10px] font-mono text-slate-500">窄带直连</span>
-                  </div>
-                  <div className="space-y-1">
-                    {PHONE_SURVIVAL_PRESETS.map((preset, idx) => (
-                      <button
-                        key={preset.id}
-                        onClick={() => setPhonePresetIdx(idx)}
-                        className={`w-full text-left px-2 py-1.5 rounded border transition-colors cursor-pointer ${
-                          phonePresetIdx === idx
-                            ? 'bg-amber-500/15 border-amber-400/55 text-amber-100'
-                            : 'bg-[#0B111C] border-[#1C2A40] text-slate-300 hover:border-[#2C4264]'
-                        }`}
-                      >
-                        <div className="text-[10.5px] font-medium leading-tight">{preset.title}</div>
-                        <div className="text-[9.5px] text-slate-400 font-mono mt-0.5 truncate">
-                          {preset.inputMode} · {preset.rawSizeLabel} → {preset.payloadKb} KB
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="text-[10px] text-slate-300 leading-snug border-t border-[#18253A] pt-1.5">
-                    <div>位置：{activePhonePreset.location}</div>
-                    <div className="text-slate-400 mt-0.5">{activePhonePreset.promptSnippet}</div>
-                  </div>
-                  <label className="flex items-center gap-2 px-2 py-1.5 rounded bg-[#0B111C] border border-[#1E2E47] text-[10.5px] text-slate-200 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={localFirst}
-                      onChange={(e) => setLocalFirst(e.target.checked)}
-                      className="accent-cyan-400 cursor-pointer"
-                    />
-                    <span>端侧轻量推理先筛图/压缩/转写省窄带</span>
-                  </label>
-                </div>
-              )}
-            </div>
-
-            {/* Target Mode */}
+          <form onSubmit={handleDispatchFromSim} className="space-y-3 text-xs">
             <div className="border border-[#1E2C44] rounded bg-[#0F1726] p-3 space-y-2.5">
-              <div className="text-xs font-semibold text-slate-100">提交与调度方式</div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-100">客户端服务申请</span>
                 <button
-                  onClick={() => setSubmitMode('auto')}
-                  className={`h-8 rounded text-xs border cursor-pointer transition-colors ${
-                    submitMode === 'auto'
-                      ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-100 font-medium'
-                      : 'bg-[#080D16] border-[#1E2C44] text-slate-400 hover:text-slate-200'
-                  }`}
+                  type="button"
+                  onClick={onOpenServicesCatalog}
+                  className="inline-flex items-center gap-1 text-[10.5px] text-cyan-300 hover:text-cyan-200 cursor-pointer"
                 >
-                  基座智能调度
-                </button>
-                <button
-                  onClick={() => setSubmitMode('manual')}
-                  className={`h-8 rounded text-xs border cursor-pointer transition-colors ${
-                    submitMode === 'manual'
-                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-100 font-medium'
-                      : 'bg-[#080D16] border-[#1E2C44] text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  指定目标节点
+                  <Boxes className="w-3 h-3" />
+                  <span>服务目录</span>
                 </button>
               </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                填写客户端坐标、所需卫星服务与期望时间段，提交后自动跳转「资源调度平台」筛选该时空窗口内的过境可用节点。
+              </p>
 
-              {submitMode === 'auto' ? (
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  {terminalId === 'term-uav'
-                    ? '公海断网优先命中过境星载节点（MR-100 / GS30 / VM）就近推理，仅回传告警坐标与目标切片。'
-                    : terminalId === 'term-pc'
-                      ? pcWindowMode === 'offline'
-                        ? '断链窗口直接调用船载 NVIDIA GPU 对缓存切片执行离线复核与漂移推演。'
-                        : '过境窗口协同星载节点与北京昇腾集群，融合跨星切片与漂移态势。'
-                      : '端侧先压缩筛图与转写省窄带，再经直连卫星链路发送至地面昇腾大模型返回生存指导。'}
-                </p>
-              ) : (
-                <label className="block text-[11px] text-slate-400">
-                  指定目标算力节点
+              {reqError && (
+                <div className="px-2.5 py-1.5 rounded bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200">
+                  {reqError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-400">客户端 ID</span>
+                  <input
+                    type="text"
+                    value={reqClientId}
+                    onChange={(e) => setReqClientId(e.target.value)}
+                    className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-400">终端类型</span>
                   <select
-                    value={manualTargetId}
-                    onChange={(e) => setManualTargetId(e.target.value)}
-                    className="mt-1 w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                    value={reqClientType}
+                    onChange={(e) =>
+                      setReqClientType(e.target.value as SchedulerRequest['clientType'])
+                    }
+                    className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
                   >
-                    <option value="dc-bj">
-                      北京地面中心（{groundNodes[0]?.npuCards ?? 4}×昇腾 NPU）
-                    </option>
-                    <optgroup label="星载物理板卡节点">
-                      {physicalSats.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.id} · {s.physicalBinding?.vendorLabel}{' '}
-                          {s.visibleToGroundIds.length > 0 ? '[可见]' : '[窗外]'}
-                        </option>
-                      ))}
-                    </optgroup>
-                    <optgroup label="虚拟机卫星节点">
-                      {vmSats.slice(0, 16).map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.id} · VM {s.visibleToGroundIds.length > 0 ? '[可见]' : '[窗外]'}
-                        </option>
-                      ))}
-                    </optgroup>
-                    <optgroup label="端侧本地推理">
-                      <option value="term-pc">搜救指挥船本地（NVIDIA GPU 离线续算）</option>
-                      <option value="term-phone">野外求救手机端侧（离线应急指引）</option>
-                    </optgroup>
+                    <option value="uav">无人机</option>
+                    <option value="pc">PC 终端</option>
+                    <option value="mobile">移动终端</option>
+                    <option value="custom">自定义</option>
                   </select>
                 </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-400">纬度 (°N)</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={-90}
+                    max={90}
+                    value={reqLat}
+                    onChange={(e) => setReqLat(e.target.value)}
+                    className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono tabular-nums text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-400">经度 (°E)</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={-180}
+                    max={180}
+                    value={reqLon}
+                    onChange={(e) => setReqLon(e.target.value)}
+                    className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono tabular-nums text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-400">所需卫星服务</span>
+                <select
+                  value={selectedService?.id ?? ''}
+                  onChange={(e) => setReqServiceId(e.target.value)}
+                  className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                >
+                  {enabledServices.map((svc) => (
+                    <option key={svc.id} value={svc.id}>
+                      {svc.name} ({svc.code})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {selectedService && (
+                <div className="rounded bg-[#080D16] border border-[#18253A] p-2 text-[10.5px] text-slate-400 space-y-0.5">
+                  <div className="text-slate-300 leading-snug">{selectedService.description}</div>
+                  <div className="font-mono text-slate-500">
+                    显存 ≥{selectedService.minMemoryGb}GB · 帧大小 {selectedService.typicalSizeMb}MB
+                  </div>
+                </div>
               )}
 
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-400">开始 (T+ 分钟)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={reqStartMin}
+                    onChange={(e) => setReqStartMin(e.target.value)}
+                    className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono tabular-nums text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-400">结束 (T+ 分钟)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={reqEndMin}
+                    onChange={(e) => setReqEndMin(e.target.value)}
+                    className="w-full h-8 px-2 bg-[#070B12] border border-[#243652] rounded font-mono tabular-nums text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                  />
+                </label>
+              </div>
+
               <button
-                onClick={handleSubmit}
+                type="submit"
                 className="w-full inline-flex items-center justify-center gap-1.5 h-9 rounded bg-cyan-500/20 border border-cyan-400/60 text-xs font-medium text-cyan-100 hover:bg-cyan-500/30 transition-colors cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>提交任务并运行协同仿真</span>
+                <span>提交至资源调度平台查询过境资源</span>
               </button>
             </div>
-          </>
+          </form>
         )}
 
         {/* TAB 2: NODE PAIR LINK SIMULATION + STATION VISIBLE SAT FILTER */}

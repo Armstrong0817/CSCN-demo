@@ -1,13 +1,14 @@
 import {
-  AerialCaptureCard,
   ComputeVendor,
   GroundNode,
   GroundNodeId,
   LinkCurvePoint,
   LinkMetrics,
-  PcWindowMode,
-  PhoneSurvivalPreset,
+  ResourceCandidate,
   SatelliteBase,
+  SatelliteServiceDef,
+  SchedulerRequest,
+  SmartPolicyId,
   StationSatSummary,
   SubmitMode,
   TaskRecord,
@@ -627,13 +628,13 @@ export function resetTraceCounter() {
 
 export function createScheduledTask(params: {
   terminalId: TerminalId;
+  clientLabel?: string;
   title: string;
+  serviceName: string;
   submitMode: SubmitMode;
   manualTargetId: string;
-  localFirst: boolean;
-  aerialCard?: AerialCaptureCard;
-  pcWindowMode?: PcWindowMode;
-  phonePreset?: PhoneSurvivalPreset;
+  frameSizeMb?: number;
+  deployMode?: 'deploy_new' | 'call_existing';
   sats: SatelliteBase[];
   groundNodes: GroundNode[];
   simSec: number;
@@ -641,13 +642,13 @@ export function createScheduledTask(params: {
 }): TaskRecord {
   const {
     terminalId,
+    clientLabel,
     title,
+    serviceName,
     submitMode,
     manualTargetId,
-    localFirst,
-    aerialCard,
-    pcWindowMode = 'collab',
-    phonePreset,
+    frameSizeMb = 6.5,
+    deployMode = 'deploy_new',
     sats,
     groundNodes,
     simSec,
@@ -665,557 +666,156 @@ export function createScheduledTask(params: {
     let best: { gw: GroundNode; metrics: LinkMetrics } | null = null;
     for (const g of groundNodes) {
       const m = estimateLinkMetrics(sat.id, g.id, satMap, groundMap, simSec, faultedPairKeys);
-      if (m.inWindow) {
-        if (!best || m.rateMbps > best.metrics.rateMbps) {
-          best = { gw: g, metrics: m };
-        }
+      if (m.inWindow && (!best || m.rateMbps > best.metrics.rateMbps)) {
+        best = { gw: g, metrics: m };
       }
     }
     return best;
   };
 
-  const visiblePhysical = sats
-    .filter((s) => s.tier === 'physical')
-    .map((s) => ({ sat: s, link: getBestGroundLink(s) }))
-    .filter((x): x is { sat: SatelliteBase; link: { gw: GroundNode; metrics: LinkMetrics } } => x.link !== null);
-
-  const visibleVm = sats
-    .filter((s) => s.tier === 'vm')
-    .map((s) => ({ sat: s, link: getBestGroundLink(s) }))
-    .filter((x): x is { sat: SatelliteBase; link: { gw: GroundNode; metrics: LinkMetrics } } => x.link !== null);
-
-  const pickBestRelaySat = () => {
-    const pool = [...visiblePhysical, ...visibleVm];
-    if (pool.length === 0) return null;
-    pool.sort((a, b) => b.link.metrics.rateMbps - a.link.metrics.rateMbps);
-    return pool[0];
-  };
-
   let targetNodeId = 'dc-bj';
   let targetNodeName = dc.shortName;
   let hardwareLabel: ComputeVendor = '昇腾 NPU';
-  let modelName = term.modelCloud;
   let routeNodeIds: string[] = [terminalId, 'gw-bj', 'dc-bj'];
-  let windowRateMbps = 860;
-  let windowLatencyMs = 8.4;
-  let computeLatencyMs = 74;
+  let windowRateMbps = 820;
+  let windowLatencyMs = 9.2;
+  let computeLatencyMs = dc.serverCount === 2 ? 56 : 82;
   let reroutedReason: string | undefined;
-  let status: TaskRecord['status'] = 'running';
 
-  // Determine route mode
-  const isPcOfflineCache =
-    terminalId === 'term-pc' &&
-    ((submitMode === 'auto' && pcWindowMode === 'offline') ||
-      (submitMode === 'manual' && manualTargetId === 'term-pc'));
-
-  const isPhoneManualLocal =
-    terminalId === 'term-phone' && submitMode === 'manual' && manualTargetId === 'term-phone';
-
-  if (isPcOfflineCache) {
-    targetNodeId = 'term-pc';
-    targetNodeName = '远洋搜救指挥船（本地缓存）';
-    hardwareLabel = 'NVIDIA PC';
-    modelName = TERMINAL_META['term-pc'].modelLocal;
-    routeNodeIds = ['term-pc'];
-    windowRateMbps = 0;
-    windowLatencyMs = 0;
-    computeLatencyMs = 68;
-  } else if (isPhoneManualLocal) {
-    targetNodeId = 'term-phone';
-    targetNodeName = '野外求救手机（纯端侧应急）';
-    hardwareLabel = '安卓终端';
-    modelName = TERMINAL_META['term-phone'].modelLocal;
-    routeNodeIds = ['term-phone'];
-    windowRateMbps = 0;
-    windowLatencyMs = 0;
-    computeLatencyMs = 148;
-  } else if (submitMode === 'manual' && manualTargetId !== 'dc-bj') {
-    const targetSat = satMap.get(manualTargetId);
-    if (targetSat && targetSat.tier !== 'software') {
-      const bestLink = getBestGroundLink(targetSat);
-      if (bestLink) {
-        targetNodeId = targetSat.id;
-        targetNodeName = targetSat.id;
-        hardwareLabel =
-          targetSat.tier === 'physical'
-            ? targetSat.physicalBinding!.vendorLabel
-            : '虚拟化 VM';
-        modelName =
-          targetSat.tier === 'physical'
-            ? targetSat.physicalBinding!.deployedService
-            : targetSat.vmBinding!.deployedService;
-        routeNodeIds = [terminalId, targetSat.id, bestLink.gw.id];
-        windowRateMbps = bestLink.metrics.rateMbps;
-        windowLatencyMs = bestLink.metrics.latencyMs;
-        computeLatencyMs = targetSat.tier === 'physical' ? 96 : 168;
-      } else {
-        reroutedReason = `指定节点 ${targetSat.id} 当前不在地面可见窗口或链路故障，基座自动回退至北京地面中心（昇腾 NPU）执行`;
-        targetNodeId = 'dc-bj';
-        targetNodeName = dc.shortName;
-        hardwareLabel = '昇腾 NPU';
-        modelName = term.modelCloud;
-        routeNodeIds = [terminalId, terminalId === 'term-phone' ? 'gw-ks' : 'gw-sy', 'dc-bj'];
-        windowRateMbps = 680;
-        windowLatencyMs = 9.4;
-        computeLatencyMs = dc.serverCount === 2 ? 54 : 78;
-      }
+  if (manualTargetId && manualTargetId !== 'dc-bj' && satMap.has(manualTargetId)) {
+    const targetSat = satMap.get(manualTargetId)!;
+    const bestLink = getBestGroundLink(targetSat);
+    targetNodeId = targetSat.id;
+    targetNodeName = targetSat.id;
+    hardwareLabel =
+      targetSat.tier === 'physical'
+        ? targetSat.physicalBinding?.vendorLabel ?? '天数 MR-100'
+        : '虚拟化 VM';
+    computeLatencyMs = targetSat.tier === 'physical' ? 96 : 148;
+    if (bestLink) {
+      routeNodeIds = [terminalId, targetSat.id, bestLink.gw.id];
+      windowRateMbps = bestLink.metrics.rateMbps;
+      windowLatencyMs = bestLink.metrics.latencyMs;
     } else {
-      targetNodeId = 'dc-bj';
-      targetNodeName = dc.shortName;
-      hardwareLabel = '昇腾 NPU';
-      modelName = term.modelCloud;
-      routeNodeIds = [terminalId, terminalId === 'term-phone' ? 'gw-ks' : 'gw-sy', 'dc-bj'];
-      windowRateMbps = 760;
-      windowLatencyMs = 8.2;
-      computeLatencyMs = dc.serverCount === 2 ? 52 : 76;
+      routeNodeIds = [terminalId, targetSat.id, 'gw-bj'];
+      windowRateMbps = 0;
+      windowLatencyMs = 0;
+      reroutedReason = `目标卫星 ${targetSat.id} 当前不在信关站可见窗口内，等待进入窗口后建立星地回传`;
     }
-  } else if (submitMode === 'manual' && manualTargetId === 'dc-bj') {
-    const relay = pickBestRelaySat();
-    targetNodeId = 'dc-bj';
-    targetNodeName = dc.shortName;
-    hardwareLabel = '昇腾 NPU';
-    modelName = term.modelCloud;
-    routeNodeIds = relay
-      ? [terminalId, relay.sat.id, relay.link.gw.id, 'dc-bj']
-      : [terminalId, terminalId === 'term-phone' ? 'gw-ks' : 'gw-sy', 'dc-bj'];
-    windowRateMbps = relay ? relay.link.metrics.rateMbps : 540;
-    windowLatencyMs = relay ? relay.link.metrics.latencyMs : 10.2;
-    computeLatencyMs = dc.serverCount === 2 ? 52 : 76;
-  } else if (terminalId === 'term-phone') {
-    // Off-grid phone survival rescue: always edge compress/transcribe -> satellite direct -> ground Ascend LLM
-    const relay = pickBestRelaySat();
-    targetNodeId = 'dc-bj';
-    targetNodeName = dc.shortName;
-    hardwareLabel = '昇腾 NPU';
-    modelName = TERMINAL_META['term-phone'].modelCloud;
-    routeNodeIds = relay
-      ? ['term-phone', relay.sat.id, relay.link.gw.id, 'dc-bj']
-      : ['term-phone', 'gw-ks', 'dc-bj'];
-    windowRateMbps = relay ? Math.max(12, Math.round(relay.link.metrics.rateMbps * 0.08)) : 16;
-    windowLatencyMs = relay ? Number((relay.link.metrics.latencyMs + 4.8).toFixed(1)) : 14.5;
-    computeLatencyMs = dc.serverCount === 2 ? 62 : 88;
   } else {
-    // Auto scheduling: UAV strongly prefers passing onboard nodes (MR-100 / GS30 / VM); PC collab prefers Ascend/MR-100/GS30
-    const candidates: Array<{
-      id: string;
-      name: string;
-      hw: ComputeVendor;
-      model: string;
-      route: string[];
-      rate: number;
-      lat: number;
-      comp: number;
-      score: number;
-    }> = [];
-
-    visiblePhysical.forEach(({ sat, link }) => {
-      const comp = sat.physicalBinding!.cardType === 'MR-100' ? 92 : 104;
-      const uavBonus = terminalId === 'term-uav' ? -120 : -20;
-      candidates.push({
-        id: sat.id,
-        name: sat.id,
-        hw: sat.physicalBinding!.vendorLabel,
-        model: sat.physicalBinding!.deployedService,
-        route: [terminalId, sat.id, link.gw.id],
-        rate: link.metrics.rateMbps,
-        lat: link.metrics.latencyMs,
-        comp,
-        score: comp + link.metrics.latencyMs * 2 + sat.computeUtil * 1.1 + uavBonus,
-      });
-    });
-
-    visibleVm.forEach(({ sat, link }) => {
-      const comp = 158;
-      const uavBonus = terminalId === 'term-uav' ? -70 : 10;
-      candidates.push({
-        id: sat.id,
-        name: sat.id,
-        hw: '虚拟化 VM',
-        model: sat.vmBinding!.deployedService,
-        route: [terminalId, sat.id, link.gw.id],
-        rate: link.metrics.rateMbps,
-        lat: link.metrics.latencyMs,
-        comp,
-        score: comp + link.metrics.latencyMs * 2 + sat.computeUtil * 1.2 + uavBonus,
-      });
-    });
-
-    const dcComp = dc.serverCount === 2 ? 56 : 84;
-    const relay = pickBestRelaySat();
-    candidates.push({
-      id: 'dc-bj',
-      name: dc.shortName,
-      hw: '昇腾 NPU',
-      model: term.modelCloud,
-      route: relay
-        ? [terminalId, relay.sat.id, relay.link.gw.id, 'dc-bj']
-        : [terminalId, terminalId === 'term-uav' ? 'gw-sy' : 'gw-sy', 'dc-bj'],
-      rate: relay ? relay.link.metrics.rateMbps : 620,
-      lat: relay ? relay.link.metrics.latencyMs : 9.6,
-      comp: dcComp,
-      score: dcComp + 18 + dc.computeUtil * 0.9,
-    });
-
-    candidates.sort((a, b) => a.score - b.score);
-    const best = candidates[0];
-    targetNodeId = best.id;
-    targetNodeName = best.name;
-    hardwareLabel = best.hw;
-    modelName = best.model;
-    routeNodeIds = best.route;
-    windowRateMbps = best.rate;
-    windowLatencyMs = best.lat;
-    computeLatencyMs = best.comp;
+    targetNodeId = 'dc-bj';
+    targetNodeName = dc.shortName;
+    hardwareLabel = '昇腾 NPU';
+    routeNodeIds = [terminalId, 'gw-bj', 'dc-bj'];
   }
 
   const transmissionLatencyMs =
     windowRateMbps <= 0
       ? 0
-      : terminalId === 'term-phone'
-        ? Math.round(windowLatencyMs * 2 + ((phonePreset?.payloadKb ?? 48) * 8) / Math.max(4, windowRateMbps))
-        : terminalId === 'term-uav'
-          ? Math.round(windowLatencyMs * 2 + ((aerialCard?.sizeMb ?? 7.8) * 0.05 * 8) / Math.max(10, windowRateMbps) * 18 + 14)
-          : Math.round(windowLatencyMs * 2 + 16);
+      : Math.round(windowLatencyMs * 2 + (frameSizeMb * 8) / Math.max(10, windowRateMbps) * 18 + 10);
 
-  const step1 = 12;
-  const step2 = isPcOfflineCache ? 14 : terminalId === 'term-phone' ? (localFirst ? 36 : 12) : 18;
-  const step3 = isPcOfflineCache ? 16 : 24;
-  const step4 = reroutedReason ? 38 : isPcOfflineCache ? 10 : 16;
+  const step1 = 10;
+  const step2 = deployMode === 'call_existing' ? 6 : 24;
+  const step3 = 18;
+  const step4 = reroutedReason ? 32 : 12;
   const totalLatencyMs = step1 + step2 + step3 + step4 + computeLatencyMs + transmissionLatencyMs;
+  const displayClient = clientLabel || term.shortName;
+  const kgEvidence = `查询参数：服务「${serviceName}」· 目标节点 ${targetNodeName}（${hardwareLabel}）· 调度方式 ${submitMode === 'auto' ? '智能调度' : '手动选点'}`;
 
-  const visComputeCount = sats.filter((s) => s.tier !== 'software' && s.visibleToGroundIds.length > 0).length;
-  let kgEvidence = '';
-  let steps: TraceStep[] = [];
-
-  if (terminalId === 'term-uav') {
-    const isSpaceNode = targetNodeId !== 'dc-bj';
-    kgEvidence = `命中图谱 [公海搜救-海面目标 → 过境星载节点]：当前可见可算星 ${visComputeCount} 颗，优先就近上星推理以节省窄带回传。`;
-    steps = [
-      {
-        index: 1,
-        title: '公海航拍采集',
-        moduleName: '终端接入',
-        nodeId: 'term-uav',
-        nodeLabel: '搜救无人机',
-        hardwareLabel: term.hardwareLabel,
-        durationMs: step1,
-        status: 'success',
-        detail: aerialCard
-          ? `公海无地面网络，抓拍「${aerialCard.title}」（${aerialCard.sizeMb} MB · ${aerialCard.flightInfo}）。`
-          : '公海无地面网络，完成海面光学与热红外图像采集。',
-      },
-      {
-        index: 2,
-        title: '智能体就近编排',
-        moduleName: '智能体开发与集群协作',
-        nodeId: routeNodeIds[Math.min(1, routeNodeIds.length - 1)],
-        nodeLabel: '星地协同编排代理',
-        hardwareLabel: '智能体集群',
-        durationMs: step2,
-        status: 'success',
-        detail: '识别为公海断网搜救任务，策略：原图上星就近推理，仅回传告警坐标与目标切片。',
-      },
-      {
-        index: 3,
-        title: '可见星历图谱检索',
-        moduleName: '数据处理与领域知识图谱',
-        nodeId: targetNodeId,
-        nodeLabel: '星载/图谱索引',
-        hardwareLabel: '知识图谱',
-        durationMs: step3,
-        status: 'success',
-        detail: '检索海面搜救航区过境星（优先 MR-100 / GS30 / VM）与信关站可见窗口。',
-        evidence: kgEvidence,
-      },
-      {
-        index: 4,
-        title: isSpaceNode ? '命中过境星载节点' : '回退调度地面昇腾',
-        moduleName: '星地协同算力调度',
-        nodeId: targetNodeId,
-        nodeLabel: targetNodeName,
-        hardwareLabel,
-        durationMs: step4,
-        status: reroutedReason ? 'rescheduled' : 'success',
-        detail: reroutedReason
-          ? reroutedReason
-          : isSpaceNode
-            ? `上传图像至过境星载节点 ${targetNodeName}（${hardwareLabel}），实时速率 ${windowRateMbps} Mbps / 时延 ${windowLatencyMs} ms。`
-            : `当前过境可算星稀缺，经信关站回退至北京地面中心（昇腾 NPU）执行检测。`,
-        evidence: `路径：${routeNodeIds.join(' → ')}`,
-      },
-      {
-        index: 5,
-        title: '星上目标检测推理',
-        moduleName: '模型开发部署与协同推理',
-        nodeId: targetNodeId,
-        nodeLabel: targetNodeName,
-        hardwareLabel,
-        durationMs: computeLatencyMs,
-        status: 'running',
-        detail: `调用 ${modelName} 识别海面疑似遇难船只、救生筏与漂浮残骸（基准验证模型）。`,
-      },
-      {
-        index: 6,
-        title: '回传告警坐标与切片',
-        moduleName: '星地协同传输',
-        nodeId: 'term-uav',
-        nodeLabel: '搜救指挥链路',
-        hardwareLabel: '目标切片 38KB',
-        durationMs: transmissionLatencyMs,
-        status: 'pending',
-        detail: '原图留存星上缓存，仅回传告警坐标与 38 KB 目标截图切片，大幅降低星地带宽占用。',
-      },
-    ];
-  } else if (terminalId === 'term-pc') {
-    if (isPcOfflineCache) {
-      kgEvidence = '海上断链窗口触发本地续算：命中上一过境窗口缓存的 12 帧目标切片与洋流矢量记录。';
-      steps = [
-        {
-          index: 1,
-          title: '读取缓存目标切片',
-          moduleName: '终端接入',
-          nodeId: 'term-pc',
-          nodeLabel: '搜救指挥船',
-          hardwareLabel: '本地缓存库',
-          durationMs: step1,
-          status: 'success',
-          detail: '当前处于海上断链窗口，读取上一过境窗口星上回传的 12 张海面目标切片与态势快照。',
-        },
-        {
-          index: 2,
-          title: '离线协同代理启动',
-          moduleName: '智能体开发与集群协作',
-          nodeId: 'term-pc',
-          nodeLabel: '船载离线代理',
-          hardwareLabel: '离线模式',
-          durationMs: step2,
-          status: 'success',
-          detail: '检测无可用地面宽带，自动切换为「断链窗口 · 缓存离线续算」工作流。',
-        },
-        {
-          index: 3,
-          title: '本地海况图谱检索',
-          moduleName: '数据处理与领域知识图谱',
-          nodeId: 'term-pc',
-          nodeLabel: '船载轻量图谱',
-          hardwareLabel: '离线索引',
-          durationMs: step3,
-          status: 'success',
-          detail: '加载海区历史漂移样本、风浪流参数与疑似遇难船型特征对照表。',
-          evidence: kgEvidence,
-        },
-        {
-          index: 4,
-          title: '命中船载 GPU 本地算力',
-          moduleName: '星地协同算力调度',
-          nodeId: 'term-pc',
-          nodeLabel: 'NVIDIA RTX 4080',
-          hardwareLabel: 'NVIDIA PC',
-          durationMs: step4,
-          status: 'success',
-          detail: '无星地链路依赖，直接调度船载 NVIDIA GPU 执行切片离线复核与漂移计算。',
-          evidence: '路径：船载缓存 → NVIDIA RTX 4080 本地闭环',
-        },
-        {
-          index: 5,
-          title: '切片复核与漂移推演',
-          moduleName: '模型开发部署与协同推理',
-          nodeId: 'term-pc',
-          nodeLabel: 'NVIDIA RTX 4080',
-          hardwareLabel: 'NVIDIA PC',
-          durationMs: computeLatencyMs,
-          status: 'running',
-          detail: `调用 ${modelName} 完成疑似遇难船只置信度复核及未来 6h 漂移路径推演。`,
-        },
-        {
-          index: 6,
-          title: '态势落盘待窗同步',
-          moduleName: '星地协同传输',
-          nodeId: 'term-pc',
-          nodeLabel: '搜救指挥大屏',
-          hardwareLabel: '待下窗同步',
-          durationMs: 0,
-          status: 'pending',
-          detail: '更新指挥船搜救航线扇区，并将复核结论写入待传队列，待下次卫星过境自动回传。',
-        },
-      ];
-    } else {
-      kgEvidence = `过境窗口星地协同：关联当前可见可算星 ${visComputeCount} 颗，融合跨星目标切片与船载历史轨迹。`;
-      steps = [
-        {
-          index: 1,
-          title: '拉取过境卫星切片',
-          moduleName: '终端接入',
-          nodeId: 'term-pc',
-          nodeLabel: '搜救指挥船',
-          hardwareLabel: term.hardwareLabel,
-          durationMs: step1,
-          status: 'success',
-          detail: '当前处于卫星过境窗口，指挥船发起卫星目标切片与跨星态势同步拉取请求。',
-        },
-        {
-          index: 2,
-          title: '星船云任务编排',
-          moduleName: '智能体开发与集群协作',
-          nodeId: routeNodeIds[Math.min(1, routeNodeIds.length - 1)],
-          nodeLabel: '跨星协同代理',
-          hardwareLabel: '智能体集群',
-          durationMs: step2,
-          status: 'success',
-          detail: '编排 [拉取跨星切片 → 结合船载缓存 → 联合漂移推演 → 态势分发] 流程。',
-        },
-        {
-          index: 3,
-          title: '海事搜救图谱关联',
-          moduleName: '数据处理与领域知识图谱',
-          nodeId: targetNodeId,
-          nodeLabel: '图谱检索服务',
-          hardwareLabel: '知识图谱',
-          durationMs: step3,
-          status: 'success',
-          detail: '关联遇难船只最后 AIS 位置、海流矢量及多星过境疑似目标切片。',
-          evidence: kgEvidence,
-        },
-        {
-          index: 4,
-          title: '随过境窗口星地协同',
-          moduleName: '星地协同算力调度',
-          nodeId: targetNodeId,
-          nodeLabel: targetNodeName,
-          hardwareLabel,
-          durationMs: step4,
-          status: reroutedReason ? 'rescheduled' : 'success',
-          detail: reroutedReason
-            ? reroutedReason
-            : `命中 ${targetNodeName}（${hardwareLabel}），实时速率 ${windowRateMbps} Mbps / 时延 ${windowLatencyMs} ms。`,
-          evidence: `路径：${routeNodeIds.join(' → ')}`,
-        },
-        {
-          index: 5,
-          title: '跨星复核与漂移推演',
-          moduleName: '模型开发部署与协同推理',
-          nodeId: targetNodeId,
-          nodeLabel: targetNodeName,
-          hardwareLabel,
-          durationMs: computeLatencyMs,
-          status: 'running',
-          detail: `调用 ${modelName} 融合多星切片，输出遇难船只置信排序与漂移预测走廊。`,
-        },
-        {
-          index: 6,
-          title: '回传指挥态势包',
-          moduleName: '星地协同传输',
-          nodeId: 'term-pc',
-          nodeLabel: '搜救指挥船',
-          hardwareLabel: 'NVIDIA PC',
-          durationMs: transmissionLatencyMs,
-          status: 'pending',
-          detail: '向指挥船同步复核后目标切片与漂移矢量，并同步更新本地断链离线缓存。',
-        },
-      ];
-    }
-  } else {
-    // Phone off-grid survival rescue
-    const preset = phonePreset;
-    kgEvidence = `命中野外生存图谱 [${preset?.title ?? '应急求救'}]：窄带优先压缩（${preset?.rawSizeLabel ?? '4.8 MB'} → ${preset?.payloadKb ?? 62} KB）经卫星直连上送昇腾大模型。`;
-    steps = [
-      {
-        index: 1,
-        title: '野外无信号求救采集',
-        moduleName: '终端接入',
-        nodeId: 'term-phone',
-        nodeLabel: '野外求救手机',
-        hardwareLabel: 'Android 终端',
-        durationMs: step1,
-        status: 'success',
-        detail: preset
-          ? `${preset.location}，采集「${preset.inputMode}」（${preset.rawSummary}）。`
-          : '无地面蜂窝信号区域采集现场求救图文/语音信息。',
-      },
-      {
-        index: 2,
-        title: isPhoneManualLocal || localFirst ? '端侧轻量筛图与压缩' : '窄带文本直传打包',
-        moduleName: '智能体开发与集群协作',
-        nodeId: 'term-phone',
-        nodeLabel: '端侧轻量代理',
-        hardwareLabel: 'Android NPU',
-        durationMs: step2,
-        status: 'success',
-        detail:
-          isPhoneManualLocal || localFirst
-            ? `端侧 1.5B 模型先筛图/压缩/语音转写省窄带：${preset?.compressedSummary ?? '原图压缩至 62 KB'}。`
-            : '跳过端侧压缩直接截取核心文本摘要打包发送。',
-      },
-      {
-        index: 3,
-        title: '生存知识图谱校验',
-        moduleName: '数据处理与领域知识图谱',
-        nodeId: isPhoneManualLocal ? 'term-phone' : 'dc-bj',
-        nodeLabel: isPhoneManualLocal ? '端侧离线手册' : '应急生存图谱',
-        hardwareLabel: '知识图谱',
-        durationMs: step3,
-        status: 'success',
-        detail: '匹配高原/荒漠/深山急救处置条目与区域救援协调点约束。',
-        evidence: kgEvidence,
-      },
-      {
-        index: 4,
-        title: isPhoneManualLocal ? '纯端侧应急模式' : '直连卫星上送昇腾',
-        moduleName: '星地协同算力调度',
-        nodeId: targetNodeId,
-        nodeLabel: targetNodeName,
-        hardwareLabel,
-        durationMs: step4,
-        status: reroutedReason ? 'rescheduled' : 'success',
-        detail: isPhoneManualLocal
-          ? '未建立卫星直连，使用手机端侧轻量模型生成离线急救指引。'
-          : reroutedReason
-            ? reroutedReason
-            : `压缩包经卫星窄带直连链路发送至北京地面中心（昇腾 NPU），链路速率 ${windowRateMbps} Mbps / 时延 ${windowLatencyMs} ms。`,
-        evidence: `路径：${routeNodeIds.join(' → ')}`,
-      },
-      {
-        index: 5,
-        title: isPhoneManualLocal ? '端侧离线生存推理' : '地面昇腾大模型研判',
-        moduleName: '模型开发部署与协同推理',
-        nodeId: targetNodeId,
-        nodeLabel: targetNodeName,
-        hardwareLabel,
-        durationMs: computeLatencyMs,
-        status: 'running',
-        detail: `调用 ${modelName} 综合位置与求救摘要生成分级自救步骤（基准验证模型）。`,
-      },
-      {
-        index: 6,
-        title: '回传生存指导与建议',
-        moduleName: '星地协同传输',
-        nodeId: 'term-phone',
-        nodeLabel: '野外求救手机',
-        hardwareLabel: '窄带短报文',
-        durationMs: transmissionLatencyMs,
-        status: 'pending',
-        detail: preset
-          ? `窄带回传：「${preset.rescueAdviceHint}」`
-          : '经直连卫星窄带回传生存指导与附近救援协调建议。',
-      },
-    ];
-  }
+  const steps: TraceStep[] = [
+    {
+      index: 1,
+      title: '客户端提交申请',
+      moduleName: '终端接入',
+      nodeId: terminalId,
+      nodeLabel: displayClient,
+      hardwareLabel: term.hardwareLabel,
+      durationMs: step1,
+      status: 'success',
+      detail: `${displayClient} 提交服务「${serviceName}」处理请求（数据量 ${frameSizeMb} MB）。`,
+    },
+    {
+      index: 2,
+      title: deployMode === 'call_existing' ? '复用已部署服务' : '服务部署与启动',
+      moduleName: '卫星服务编排',
+      nodeId: targetNodeId,
+      nodeLabel: targetNodeName,
+      hardwareLabel,
+      durationMs: step2,
+      status: 'success',
+      detail:
+        deployMode === 'call_existing'
+          ? `节点 ${targetNodeName} 已运行「${serviceName}」，直接建立调用会话。`
+          : `向 ${targetNodeName} 下发「${serviceName}」容器并完成健康检查拉起。`,
+    },
+    {
+      index: 3,
+      title: '过境窗口与链路核查',
+      moduleName: '180星仿真平台',
+      nodeId: targetNodeId,
+      nodeLabel: '轨道/窗口接口',
+      hardwareLabel: '仿真查询',
+      durationMs: step3,
+      status: 'success',
+      detail: '核验节点可见窗口、可用显存与星地链路参数。',
+      evidence: kgEvidence,
+    },
+    {
+      index: 4,
+      title: reroutedReason ? '等待过境窗口' : '资源通道就绪',
+      moduleName: '资源调度平台',
+      nodeId: targetNodeId,
+      nodeLabel: targetNodeName,
+      hardwareLabel,
+      durationMs: step4,
+      status: reroutedReason ? 'rescheduled' : 'success',
+      detail: reroutedReason
+        ? reroutedReason
+        : `通道建立完成，实时速率 ${windowRateMbps} Mbps / 时延 ${windowLatencyMs} ms。`,
+      evidence: `路径：${routeNodeIds.join(' → ')}`,
+    },
+    {
+      index: 5,
+      title: '服务推理处理',
+      moduleName: '卫星服务执行',
+      nodeId: targetNodeId,
+      nodeLabel: targetNodeName,
+      hardwareLabel,
+      durationMs: computeLatencyMs,
+      status: 'running',
+      detail: `在 ${targetNodeName}（${hardwareLabel}）上执行「${serviceName}」任务。`,
+    },
+    {
+      index: 6,
+      title: '结果数据回传',
+      moduleName: '星地协同传输',
+      nodeId: terminalId,
+      nodeLabel: displayClient,
+      hardwareLabel: '下行回传',
+      durationMs: transmissionLatencyMs,
+      status: 'pending',
+      detail:
+        windowRateMbps > 0
+          ? `经可见链路回传处理结果至 ${displayClient}。`
+          : '等待过境窗口建立后回传结果。',
+    },
+  ];
 
   return {
     traceId,
     terminalId,
-    terminalName: term.shortName,
+    terminalName: displayClient,
     title,
     submitMode,
     targetNodeId,
     targetNodeName,
     hardwareLabel,
-    modelName,
+    modelName: serviceName,
     createdAtSimSec: simSec,
     createdAtLabel,
     routeNodeIds,
-    status,
-    progress: 0.05,
+    status: 'running',
+    progress: 0.08,
     windowRateMbps,
     windowLatencyMs,
     totalLatencyMs,
@@ -1223,9 +823,246 @@ export function createScheduledTask(params: {
     transmissionLatencyMs,
     reroutedReason,
     kgEvidence,
-    aerialCard,
-    pcWindowMode: terminalId === 'term-pc' ? pcWindowMode : undefined,
-    phonePreset: terminalId === 'term-phone' ? phonePreset : undefined,
     steps,
   };
 }
+
+export function scoreCandidatesByPolicy(
+  candidates: ResourceCandidate[],
+  policy: SmartPolicyId
+): ResourceCandidate[] {
+  return candidates
+    .map((c) => {
+      if (!c.deployable || !c.meetsHardwareReq) {
+        return {
+          ...c,
+          scores: {
+            passTimeliness: 0,
+            linkQuality: 0,
+            hardwareFit: 0,
+            reuseBonus: 0,
+            loadBalance: 0,
+            total: 0,
+          },
+        };
+      }
+
+      const passTimeliness = Math.min(30, Math.round((c.overlapRatioPct / 100) * 20 + (c.inWindowNow ? 10 : Math.max(0, 10 - c.waitMinutes * 0.25))));
+      const linkQuality = c.linkFaulted
+        ? 2
+        : Math.min(25, Math.max(4, Math.round((c.peakRateMbps / 880) * 20 + (1 - Math.min(1, c.minLatencyMs / 18)) * 5)));
+      const hardwareFit =
+        c.nodeKind === 'physical'
+          ? c.hardwareLabel.includes('MR-100')
+            ? 20
+            : 18
+          : c.nodeKind === 'ground'
+            ? 17
+            : 13;
+      const reuseBonus = c.hasExistingService ? 15 : 3;
+      const loadBalance = Math.max(1, Math.min(10, Math.round((100 - c.computeUtil) / 10)));
+
+      let totalRaw = 0;
+      if (policy === 'latency') {
+        totalRaw = passTimeliness * 1.45 + linkQuality * 1.2 + hardwareFit * 0.7 + reuseBonus * 0.7 + loadBalance * 0.65;
+      } else if (policy === 'onboard_first') {
+        const spaceBoost = c.nodeKind === 'physical' ? 18 : c.nodeKind === 'vm' ? 9 : -10;
+        totalRaw = passTimeliness + linkQuality + hardwareFit + reuseBonus + loadBalance + spaceBoost;
+      } else if (policy === 'reuse_service') {
+        totalRaw = passTimeliness * 0.85 + linkQuality * 0.85 + hardwareFit * 0.85 + reuseBonus * 2.1 + loadBalance * 0.75;
+      } else {
+        totalRaw = passTimeliness + linkQuality + hardwareFit + reuseBonus + loadBalance;
+      }
+      if (c.linkFaulted) totalRaw = Math.max(5, totalRaw - 35);
+
+      return {
+        ...c,
+        scores: {
+          passTimeliness,
+          linkQuality,
+          hardwareFit,
+          reuseBonus,
+          loadBalance,
+          total: Math.max(0, Math.min(100, Math.round(totalRaw))),
+        },
+      };
+    })
+    .sort((a, b) => {
+      const aOk = a.deployable && a.meetsHardwareReq;
+      const bOk = b.deployable && b.meetsHardwareReq;
+      if (aOk !== bOk) return aOk ? -1 : 1;
+      if (a.deployable !== b.deployable) return a.deployable ? -1 : 1;
+      if (b.scores.total !== a.scores.total) return b.scores.total - a.scores.total;
+      return a.overlapStartSec - b.overlapStartSec;
+    });
+}
+
+// Core simulation-platform API: find all satellites passing over (lat, lon) during requested [startSec, endSec]
+export function queryAreaAvailableResources(params: {
+  request: SchedulerRequest;
+  service: SatelliteServiceDef;
+  sats: SatelliteBase[];
+  groundNodes: GroundNode[];
+  simSec: number;
+  faultedPairKeys: Set<string>;
+  deployedNodeServices?: Map<string, Set<string>>; // nodeId -> Set<serviceId>
+  policy?: SmartPolicyId;
+}): ResourceCandidate[] {
+  const {
+    request,
+    service,
+    sats,
+    groundNodes,
+    simSec,
+    faultedPairKeys,
+    deployedNodeServices = new Map(),
+    policy = 'balanced',
+  } = params;
+
+  const reqStart = Math.max(0, request.startSec);
+  const reqEnd = Math.max(reqStart + 60, request.endSec);
+  const reqSpan = reqEnd - reqStart;
+  const stepSec = 30;
+  const candidates: ResourceCandidate[] = [];
+
+  for (const sat of sats) {
+    let winStart: number | null = null;
+    let winEnd: number | null = null;
+    let peakElev = -90;
+    let minDist = 99999;
+
+    for (let t = reqStart; t <= reqEnd; t += stepSec) {
+      const pos = computeSatLatLon(sat, t);
+      const { distanceKm, elevationDeg } = computeElevationAndDistance(
+        request.lat,
+        request.lon,
+        pos.lat,
+        pos.lon,
+        sat.altKm
+      );
+      const visible =
+        elevationDeg >= MIN_ELEVATION_DEG || (elevationDeg >= 5 && distanceKm <= MAX_VIS_DISTANCE_KM);
+
+      if (visible) {
+        if (winStart === null) winStart = t;
+        winEnd = Math.min(reqEnd, t + stepSec);
+        if (elevationDeg > peakElev) peakElev = elevationDeg;
+        if (distanceKm < minDist) minDist = distanceKm;
+      } else if (winStart !== null) {
+        break;
+      }
+    }
+
+    if (winStart === null || winEnd === null) continue;
+
+    const overlapSec = Math.max(0, winEnd - winStart);
+    const overlapRatioPct = Math.min(100, Math.round((overlapSec / Math.max(1, reqSpan)) * 100));
+    const inWindowNow = simSec >= winStart && simSec <= winEnd;
+    const waitMinutes = inWindowNow ? 0 : Math.max(0, Math.round((winStart - simSec) / 60));
+    const norm = Math.max(0, Math.min(1, (peakElev - 5) / 80));
+    const linkFaulted = Array.from(faultedPairKeys).some((k) => k.includes(sat.id));
+    const peakRateMbps = linkFaulted ? 0 : Math.round(120 + Math.pow(norm, 0.85) * 760);
+    const minLatencyMs = linkFaulted ? 999 : Number((2.6 + Math.pow(1 - norm, 1.35) * 11.4).toFixed(1));
+
+    const memGb =
+      sat.tier === 'physical'
+        ? sat.physicalBinding?.memoryGb ?? 0
+        : sat.tier === 'vm'
+          ? sat.vmBinding?.memoryGb ?? 0
+          : 0;
+    const deployable = sat.tier !== 'software';
+    const meetsHardwareReq =
+      sat.tier !== 'software' &&
+      service.supportedNodeKinds.includes(sat.tier) &&
+      memGb >= service.minMemoryGb;
+
+    const runningSvcs = deployedNodeServices.get(sat.id);
+    const hasExistingService = Boolean(runningSvcs && runningSvcs.has(service.id));
+
+    candidates.push({
+      nodeId: sat.id,
+      nodeLabel: sat.id,
+      nodeKind: sat.tier,
+      hardwareLabel:
+        sat.tier === 'physical'
+          ? sat.physicalBinding?.vendorLabel ?? '物理板卡'
+          : sat.tier === 'vm'
+            ? '虚拟化 VM'
+            : '纯软件仿真（无算力）',
+      internalIp:
+        sat.tier === 'physical'
+          ? sat.physicalBinding?.internalIp ?? '-'
+          : sat.tier === 'vm'
+            ? sat.vmBinding?.internalIp ?? '-'
+            : '-',
+      memoryGb: memGb,
+      deployable,
+      meetsHardwareReq,
+      inWindowNow,
+      windowStartSec: winStart,
+      windowEndSec: winEnd,
+      windowStartLabel: formatSimClock(winStart),
+      windowEndLabel: formatSimClock(winEnd),
+      overlapStartSec: winStart,
+      overlapEndSec: winEnd,
+      overlapStartLabel: formatSimClock(winStart),
+      overlapEndLabel: formatSimClock(winEnd),
+      durationSec: overlapSec,
+      overlapRatioPct,
+      waitMinutes,
+      peakElevationDeg: Number(peakElev.toFixed(1)),
+      minDistanceKm: Math.round(minDist),
+      peakRateMbps,
+      minLatencyMs,
+      computeUtil: sat.computeUtil,
+      hasExistingService,
+      existingServiceName: hasExistingService ? service.name : '',
+      linkFaulted,
+      scores: { passTimeliness: 0, linkQuality: 0, hardwareFit: 0, reuseBonus: 0, loadBalance: 0, total: 0 },
+    });
+  }
+
+  // Always evaluate Beijing Ground Center if service supports ground deployment
+  const dc = groundNodes.find((g) => g.id === 'dc-bj');
+  if (dc) {
+    const dcMem = (dc.npuCards ?? 4) * 32;
+    const meetsGround = service.supportedNodeKinds.includes('ground');
+    const dcRunning = deployedNodeServices.get(dc.id);
+    const dcHasService = Boolean(dcRunning && dcRunning.has(service.id));
+    candidates.push({
+      nodeId: dc.id,
+      nodeLabel: dc.shortName,
+      nodeKind: 'ground',
+      hardwareLabel: `昇腾 NPU (${dc.npuCards ?? 4}卡)`,
+      internalIp: '10.180.0.10',
+      memoryGb: dcMem,
+      deployable: true,
+      meetsHardwareReq: meetsGround,
+      inWindowNow: true,
+      windowStartSec: reqStart,
+      windowEndSec: reqEnd,
+      windowStartLabel: formatSimClock(reqStart),
+      windowEndLabel: formatSimClock(reqEnd),
+      overlapStartSec: reqStart,
+      overlapEndSec: reqEnd,
+      overlapStartLabel: formatSimClock(reqStart),
+      overlapEndLabel: formatSimClock(reqEnd),
+      durationSec: reqSpan,
+      overlapRatioPct: 100,
+      waitMinutes: 0,
+      peakElevationDeg: 90,
+      minDistanceKm: 0,
+      peakRateMbps: 920,
+      minLatencyMs: 9.8,
+      computeUtil: dc.computeUtil,
+      hasExistingService: dcHasService,
+      existingServiceName: dcHasService ? service.name : '',
+      linkFaulted: false,
+      scores: { passTimeliness: 0, linkQuality: 0, hardwareFit: 0, reuseBonus: 0, loadBalance: 0, total: 0 },
+    });
+  }
+
+  return scoreCandidatesByPolicy(candidates, policy);
+}
+
+

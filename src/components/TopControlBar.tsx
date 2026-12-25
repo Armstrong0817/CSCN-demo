@@ -1,10 +1,14 @@
 import React from 'react';
-import { Play, Pause, Download, AlertTriangle } from 'lucide-react';
-import { VisibilityFilter } from '../types/sim';
+import { Play, Pause, Download, AlertTriangle, Globe2, Boxes, Layers } from 'lucide-react';
+import { PlatformViewMode, VisibilityFilter } from '../types/sim';
 import { ORBIT_PERIOD_SEC } from '../data/geoAndConfig';
 import { formatSimClock } from '../engine/constellation';
 
 interface TopControlBarProps {
+  activePlatform: PlatformViewMode;
+  onChangePlatform: (mode: PlatformViewMode) => void;
+  serviceCount?: number;
+  readyServiceCount?: number;
   simTimeSec: number;
   onScrubTime: (sec: number) => void;
   isPlaying: boolean;
@@ -26,6 +30,10 @@ interface TopControlBarProps {
 const SPEED_OPTIONS = [1, 5, 10, 60];
 
 export const TopControlBar: React.FC<TopControlBarProps> = ({
+  activePlatform,
+  onChangePlatform,
+  serviceCount,
+  readyServiceCount = 0,
   simTimeSec,
   onScrubTime,
   isPlaying,
@@ -47,17 +55,64 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
 
   return (
     <header className="shrink-0 bg-[#0B111C] border-b border-[#1E2C44]">
-      {/* Row 1: Brand Title, Notice Tag, Time Controls, Snapshot Export */}
-      <div className="flex items-center justify-between gap-3 px-4 h-11">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Row 1: Brand Title, Platform Tabs, Notice Tag, Time Controls, Snapshot Export */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 min-h-11 py-1.5">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
           <h1 className="text-[14px] md:text-[15px] font-semibold tracking-wide text-slate-100 whitespace-nowrap shrink-0">
             卫星互联网智能基座
           </h1>
-          <span className="text-[#2D405E] select-none hidden sm:inline">|</span>
-          <span className="text-xs text-slate-400 whitespace-nowrap shrink-0 hidden sm:inline">
-            180星轻量级仿真试验环境原型
-          </span>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] bg-amber-500/12 border border-amber-400/35 text-[11px] text-amber-200 whitespace-nowrap shrink-0">
+
+          {/* Primary Dual-Platform Switcher */}
+          <nav
+            className="flex items-center h-7 bg-[#070B12] border border-[#22344F] rounded p-0.5 shrink-0"
+            aria-label="平台视图切换"
+          >
+            <button
+              onClick={() => onChangePlatform('sim')}
+              className={`inline-flex items-center gap-1.5 h-full px-2.5 rounded-[2px] text-[11.5px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activePlatform === 'sim'
+                  ? 'bg-cyan-500/20 text-cyan-100'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Globe2 className="w-3.5 h-3.5 shrink-0" />
+              <span>仿真平台（180星）</span>
+            </button>
+            <button
+              onClick={() => onChangePlatform('services')}
+              className={`inline-flex items-center gap-1.5 h-full px-2.5 rounded-[2px] text-[11.5px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activePlatform === 'services'
+                  ? 'bg-amber-500/20 text-amber-100'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Boxes className="w-3.5 h-3.5 shrink-0" />
+              <span>卫星服务</span>
+              {typeof serviceCount === 'number' && (
+                <span className="font-mono text-[10px] text-amber-300/90 tabular-nums">
+                  ({serviceCount})
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => onChangePlatform('scheduler')}
+              className={`inline-flex items-center gap-1.5 h-full px-2.5 rounded-[2px] text-[11.5px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activePlatform === 'scheduler'
+                  ? 'bg-emerald-500/20 text-emerald-100'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span>资源调度平台</span>
+              {readyServiceCount > 0 && (
+                <span className="font-mono text-[10px] text-emerald-300 tabular-nums">
+                  ({readyServiceCount})
+                </span>
+              )}
+            </button>
+          </nav>
+
+          <span className="hidden 2xl:inline-flex items-center gap-1 text-[11px] text-amber-200/90 whitespace-nowrap shrink-0">
             <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" />
             <span>模拟环境 · 验证用基准模型</span>
           </span>
@@ -107,13 +162,13 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
             className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-xs font-medium bg-[#142338] border border-cyan-500/40 text-cyan-100 hover:bg-[#192D47] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-cyan-300" />
-            <span className="hidden sm:inline">导出仿真快照(JSON)</span>
-            <span className="sm:hidden">导出</span>
+            <span className="hidden sm:inline">导出快照</span>
           </button>
         </div>
       </div>
 
-      {/* Row 2: Hardware Budget Controls, Timeline Scrubber & Layer Filter Checkboxes */}
+      {/* Row 2: Hardware Budget Controls, Timeline Scrubber & Layer Filter Checkboxes (shown in Simulation view) */}
+      {activePlatform === 'sim' && (
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-1.5 border-t border-[#162033] bg-[#080D16] text-[11px]">
         {/* Left: Budget Switches */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -249,6 +304,7 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
           </label>
         </div>
       </div>
+      )}
     </header>
   );
 };
